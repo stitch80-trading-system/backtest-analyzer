@@ -1,0 +1,76 @@
+BACKTEST ANALYSIS V7 — Comprehensive Analysis with Position Sizing
+====================================================================
+
+Deposit & Position Sizing:
+- Initial deposit: $100,000
+- Risk per trade: 1% of current equity
+- Position size (in units of asset) = risk_amount / SL_distance
+    - risk_amount = equity * 1%
+    - SL_distance = |entry_price - SL_price|
+    - If SL is absent (NONE): SL_distance = entry_price * 10% (fallback)
+    - This means:
+        With SL at 5%:  position ~ 0.2 * equity / entry (larger positions)
+        With SL at 10%: position ~ 0.1 * equity / entry
+        With no SL:     position ~ 0.1 * equity / entry (same as 10%)
+- Position divided into 3 equal parts for TP scaling (1/3 closed at each TP)
+
+Drawdown Calculation:
+- Tracks equity after each closed trade
+- Peak = highest equity seen so far
+- Drawdown = peak - current equity
+- Max DD ($) = largest absolute drawdown
+- Max DD (%) = drawdown / peak * 100 at that point
+
+P&L Calculation:
+- Each TP hit closes 1/3 of position at the TP price
+- P&L per third = (exit_price - entry_price) * unit_size  [for BUY]
+- P&L per third = (entry_price - exit_price) * unit_size  [for SELL]
+- Total trade P&L = sum of all partial closes
+- Equity updates after each trade is fully closed
+
+7 Strategy Variants:
+=====================
+
+Single-Position (V1 base — any new signal closes current position):
+  V1:  No BUY SL override, no trailing
+       - BUY: no SL (sized with 10% fallback)
+       - SELL: original SL from strategy
+
+  V4:  BUY SL 5%/2.5% + BE on TP1
+       - 4h BUY SL: 5%, 1h BUY SL: 2.5%
+       - After TP1: SL moves to breakeven (entry)
+       - SELL: original SL
+
+  V5:  BUY SL 5%/2.5% + BE on TP2
+       - Same SL as V4, but BE triggers after TP2 (not TP1)
+       - SELL: original SL
+
+  V6:  BUY SL 10%/5%, no trailing
+       - 4h BUY SL: 10%, 1h BUY SL: 5%
+       - No breakeven trailing
+       - SELL: original SL
+
+Multi-Position (V2 base — same-side signals stack, opposite closes all):
+  V2-V4: Same as V4 rules but with V2 position stacking
+  V2-V5: Same as V5 rules but with V2 position stacking
+  V2-V6: Same as V6 rules but with V2 position stacking
+
+  Multi-position means:
+  - Same-side signal: opens a new position alongside existing ones
+  - Opposite-side signal: closes ALL open positions, opens new opposite
+  - Each position sized independently based on equity at open time
+  - Each position tracks its own SL/TP independently
+
+Start Year Analysis:
+- Each variant is run multiple times with different start years
+- All start from the same $100,000 deposit
+- Shows how the strategy performs across different market regimes
+- Example: starting from 2020 captures COVID crash + bull run
+           starting from 2022 captures bear market
+
+Output Files:
+- results_{variant}_{interval}.csv    — per-trade details
+- equity_{variant}_{interval}.csv     — equity time series (full period)
+- equity_{variant}_{interval}_fromYYYY.csv — equity from specific start year
+- charts/equity_all_{interval}.png    — all variants overlaid
+- charts/equity_starts_{variant}_{interval}.png — start year comparison

@@ -1,0 +1,50 @@
+BACKTEST ANALYSIS V2 — Multi-Position Mode (Same-Side Stacking)
+================================================================
+
+Position Rules:
+- Each signal opens a new position at the signal candle's close price.
+- Position size = 3 units each (divisible by 3 for TP partial closes).
+- Multiple positions CAN be open simultaneously if they are the same side.
+
+Same-Side Signal (Stacking):
+- If a new signal has the SAME side as currently open positions,
+  the new position is ADDED alongside existing ones.
+- Example: BUY is open, another BUY fires → both BUY positions remain open.
+- Each position tracks its own SL and TP levels independently.
+
+Opposite-Side Signal (Close All + Reverse):
+- If a new signal has the OPPOSITE side, ALL open positions are closed
+  at the new signal candle's close price.
+- A new position is then opened in the new direction.
+- Example: Two BUY positions are open, SELL fires →
+  both BUYs close at SELL candle's close, one SELL position opens.
+
+Take-Profit (TP) Execution:
+- TP1, TP2, TP3 are checked in order on each subsequent candle using high/low wicks.
+- On each TP hit: close 1/3 of that position (1 unit) at the TP price.
+- If all 3 TPs reached, position is fully closed.
+- Each position's TPs are tracked independently.
+
+Stop-Loss (SL) Execution:
+- SL is checked on each candle BEFORE TPs (worst-case-first logic).
+- For BUY: if candle low <= SL price → stopped out.
+- For SELL: if candle high >= SL price → stopped out.
+- SL closes ALL remaining units of THAT position at the SL price.
+- If SL is absent (NONE), the position has no stop-loss protection.
+- Each position's SL is independent; one position being stopped out
+  does NOT affect other open positions.
+
+End of Data:
+- Any positions still open at the end of available candle data
+  are closed at the last candle's close price.
+
+P&L Calculation:
+- BUY P&L per unit = close_price - entry_price
+- SELL P&L per unit = entry_price - close_price
+- Total P&L = sum of P&L across all units (partial TP + remaining close)
+
+Key Difference from V1:
+- V1 closes the current position on ANY new signal (same or opposite side).
+- V2 only closes on OPPOSITE side signals; same-side signals stack.
+- This means V2 can have multiple concurrent positions, increasing exposure
+  during trending periods when multiple same-side signals fire.

@@ -1,0 +1,56 @@
+BACKTEST ANALYSIS V3 — Maximum Adverse Excursion (MAE) before TP1
+==================================================================
+
+Purpose:
+Measures how far price moves AGAINST the position direction between
+entry and the first take-profit (TP1) hit. This answers the question:
+"How much drawdown does a winning trade endure before becoming profitable?"
+
+This is useful for:
+- Calibrating stop-loss placement: if MAE is typically < X%, then SL at X% avoids
+  premature stop-outs while still protecting against real losses.
+- Understanding entry timing quality: low MAE = good entries, high MAE = early entries.
+- Risk management: knowing the worst-case pullback before profit.
+
+Scope:
+- Only trades that actually REACHED TP1 are included.
+- Trades stopped out, closed by new signal, or that never hit TP1 are excluded.
+- For this analysis, a "new signal" before TP1 terminates tracking (the trade
+  is excluded since TP1 was not reached independently).
+
+MAE Calculation:
+- For BUY positions:
+    MAE ($) = entry_price - MIN(candle_low) for all candles between entry and TP1 hit
+    MAE (%) = MAE ($) / entry_price * 100
+- For SELL positions:
+    MAE ($) = MAX(candle_high) - entry_price for all candles between entry and TP1 hit
+    MAE (%) = MAE ($) / entry_price * 100
+
+Additional Metrics:
+- MAE / TP1 Distance Ratio: How much adverse move relative to the TP1 reward.
+    Ratio = MAE / |TP1 - entry_price|
+    Ratio < 1: adverse move was less than the TP1 distance (acceptable)
+    Ratio > 1: adverse move exceeded the TP1 distance (poor entry or wide TP)
+- Zero MAE: Trades where price went straight to TP1 without any pullback
+  against the position (no candle low below entry for BUY, no high above entry for SELL).
+
+Candle Processing:
+- Entry candle is EXCLUDED from MAE tracking (only subsequent candles count).
+- SL is checked before TP on each candle (worst-case-first).
+  If SL would be hit before TP1, the trade is classified as stopped out and excluded.
+- High/low wicks are used for both MAE tracking and TP1 hit detection.
+
+Output Columns:
+- Signal Time: when the signal was generated
+- Side: BUY or SELL
+- Signal Type: MOMENTUM, DIVERGENCE, HIDDEN_DIVERGENCE
+- Entry Price: position open price (signal candle close)
+- TP1: first take-profit target price
+- TP1 Dist ($): absolute distance from entry to TP1
+- TP1 Dist (%): TP1 distance as percentage of entry price
+- MAE ($): maximum adverse excursion in dollars
+- MAE (%): maximum adverse excursion as percentage of entry price
+- MAE Price: the worst (most adverse) price reached
+- MAE Time: timestamp of the candle with worst adverse price
+- TP1 Hit Time: timestamp of the candle where TP1 was reached
+- MAE/TP1 Ratio: MAE divided by TP1 distance (lower = better entry)

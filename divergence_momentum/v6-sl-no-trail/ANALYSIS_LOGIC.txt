@@ -1,0 +1,34 @@
+BACKTEST ANALYSIS V6 — Wider BUY Stop-Loss, No Trailing
+=========================================================
+
+Based on V1 single-position logic with one modification:
+- BUY SL overridden to a wider fixed percentage.
+- No breakeven trailing — SL stays at initial level for the entire trade.
+
+BUY Stop-Loss Override:
+- 4h BUY: SL = 10% below entry price
+- 1h BUY: SL = 5% below entry price
+- Rationale: V3 MAE analysis showed median dip for winning trades is ~1%,
+  but the dip distribution has a long tail. V4/V5 showed that 5% SL + trailing
+  was too tight, killing profitable trades. 10%/5% gives more room to survive
+  pullbacks while still capping catastrophic losses (30-45% drawdowns seen
+  in the 63 trades analyzed from V4).
+
+SELL Stop-Loss:
+- Kept from original strategy (TIME_DECAY / FIXED_PCT, typically 1.5-3%).
+
+No Trailing:
+- SL remains fixed at initial level throughout the trade.
+- V4 (BE on TP1) and V5 (BE on TP2) showed that trailing to breakeven
+  caused too many premature exits, reducing "All TPs reached" significantly.
+
+Position Rules (same as V1):
+- Single position mode — any new signal closes the current position.
+- Position size = 3 units, 1/3 closed at each TP level.
+- TP1/TP2/TP3 checked in order using candle high/low wicks.
+- SL checked before TPs on each candle (worst-case-first).
+
+P&L Calculation:
+- BUY P&L per unit = close_price - entry_price
+- SELL P&L per unit = entry_price - close_price
+- Total P&L = sum across all units (partial TP closes + remaining close)

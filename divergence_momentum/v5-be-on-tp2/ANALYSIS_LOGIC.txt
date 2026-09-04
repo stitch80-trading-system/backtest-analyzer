@@ -1,0 +1,49 @@
+BACKTEST ANALYSIS V5 — Adjusted BUY Stop-Loss + Breakeven on TP2
+==================================================================
+
+Same as V4 with one change: SL moves to breakeven after TP2 (not TP1).
+
+Modification 1 — Fixed BUY Stop-Loss (same as V4):
+- 4h BUY: SL = 5.0% below entry price
+- 1h BUY: SL = 2.5% below entry price
+- SELL signals keep their original SL from the strategy (TIME_DECAY / FIXED_PCT).
+
+Modification 2 — Breakeven Stop after TP2 (changed from V4):
+- V4 moved SL to breakeven after TP1. This was too aggressive — price often
+  retraces after TP1, stopping out at breakeven before reaching TP2/TP3.
+  V4 had 110 BE stop-outs on 4h, halving "All TPs reached" from 124 to 67.
+- V5 moves SL to breakeven only after TP2 is reached.
+  At that point 2/3 of the position is already closed at profit (TP1 + TP2),
+  and the breakeven SL protects the last 1/3 from erasing those gains.
+
+Position Rules (same as V1):
+- Each signal opens exactly ONE position at the signal candle's close price.
+- Position size = 3 units (divisible by 3 for TP partial closes).
+- Only one position can be open at a time.
+- Any new signal (same side or opposite) closes the current position
+  at the new signal candle's close price, then opens a new position.
+
+Take-Profit (TP) Execution:
+- TP1, TP2, TP3 checked in order on each candle using high/low wicks.
+- On each TP hit: close 1/3 of position (1 unit) at the TP price.
+- After TP2 hit: SL is moved to breakeven (entry price).
+
+Stop-Loss (SL) Execution:
+- SL checked on each candle BEFORE TPs (worst-case-first).
+- For BUY: candle low <= SL -> stopped out.
+- For SELL: candle high >= SL -> stopped out.
+- SL closes ALL remaining units at the SL price.
+
+Status Values:
+- "Stopped out": hit initial SL before any TP
+- "1TP + stopped out (BE)": impossible in V5 (BE only activates after TP2)
+- "2TP + stopped out (BE)": hit TP1+TP2, then breakeven SL hit on last unit
+  (locked in TP1+TP2 profit, last unit closed at entry = zero P&L on that unit)
+- "All 3 TPs reached": all three take-profits hit, position fully closed
+- "Closed by new signal": new signal fired before any TP
+- "NTP + new signal": N take-profits hit, then closed by new signal
+
+P&L Calculation:
+- BUY P&L per unit = close_price - entry_price
+- SELL P&L per unit = entry_price - close_price
+- Total P&L = sum across all units (partial TP + remaining close)

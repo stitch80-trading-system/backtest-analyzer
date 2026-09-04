@@ -1,0 +1,54 @@
+BACKTEST ANALYSIS V4 — Adjusted BUY Stop-Loss + Breakeven on TP1
+==================================================================
+
+Based on V1 single-position logic with two modifications informed by V3 MAE analysis.
+
+Modification 1 — Fixed BUY Stop-Loss:
+- Previous V1 behaviour: BUY signals had SL = NONE (no stop-loss), leading to
+  occasional catastrophic losses (-16%, -27%) when closed by a later signal.
+- V4 override:
+    4h BUY: SL = 5.0% below entry price
+    1h BUY: SL = 2.5% below entry price
+- Rationale from V3 MAE analysis:
+    4h: 90% of winning trades had MAE < 4.5%, so 5% SL preserves most winners.
+    1h: 90% of winning trades had MAE < 2.7%, so 2.5% SL preserves most winners.
+- SELL signals keep their original SL from the strategy (TIME_DECAY / FIXED_PCT).
+
+Modification 2 — Breakeven Stop after TP1:
+- Once TP1 is reached (1/3 of position closed at profit), the stop-loss is
+  moved to the entry price (breakeven).
+- This protects the remaining 2/3 of the position from turning a winner into a loser.
+- If price retraces to entry after TP1, the position is closed at zero loss
+  on the remaining units (the TP1 partial profit is already locked in).
+
+Position Rules (same as V1):
+- Each signal opens exactly ONE position at the signal candle's close price.
+- Position size = 3 units (divisible by 3 for TP partial closes).
+- Only one position can be open at a time.
+- Any new signal (same side or opposite) closes the current position
+  at the new signal candle's close price, then opens a new position.
+
+Take-Profit (TP) Execution:
+- TP1, TP2, TP3 checked in order on each candle using high/low wicks.
+- On each TP hit: close 1/3 of position (1 unit) at the TP price.
+- After TP1 hit: SL is moved to breakeven (entry price).
+
+Stop-Loss (SL) Execution:
+- SL checked on each candle BEFORE TPs (worst-case-first).
+- For BUY: candle low <= SL → stopped out.
+- For SELL: candle high >= SL → stopped out.
+- SL closes ALL remaining units at the SL price.
+
+Status Values:
+- "Stopped out": hit initial SL before any TP (full loss at SL)
+- "1TP + stopped out (BE)": hit TP1, then SL moved to breakeven and was hit
+  (locked in TP1 profit, remaining 2 units closed at entry = zero P&L on those)
+- "2TP + stopped out (BE)": hit TP1+TP2, then breakeven SL hit on last unit
+- "All 3 TPs reached": all three take-profits hit, position fully closed
+- "Closed by new signal": new signal fired before any TP
+- "NTP + new signal": N take-profits hit, then closed by new signal
+
+P&L Calculation:
+- BUY P&L per unit = close_price - entry_price
+- SELL P&L per unit = entry_price - close_price
+- Total P&L = sum across all units (partial TP + remaining close)

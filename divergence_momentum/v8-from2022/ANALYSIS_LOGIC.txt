@@ -1,0 +1,31 @@
+BACKTEST ANALYSIS V8 — All Variants from 2022, Fixed 3-Unit Positions
+======================================================================
+
+Same as V1-V6 original approach but with data starting from 2022.
+
+Position Sizing:
+- Fixed 3 units per trade (1 unit = 1 BTC)
+- No deposit tracking, no equity-based sizing
+- P&L reported in raw dollar terms
+- 1/3 of position (1 unit) closed at each TP level
+
+Why 2022+:
+- V7 comprehensive analysis showed that starting from 2022, the strategy
+  is consistently profitable on 4h with PF 1.18-1.25.
+- The 2017-2021 crypto market had extreme 40%+ crashes that distorted
+  the overall statistics. Post-2022 represents a more mature market.
+
+7 Strategy Variants:
+
+Single-Position (any new signal closes current):
+  V1:  No BUY SL, no trailing
+  V4:  BUY SL 5%/2.5% (4h/1h) + breakeven on TP1
+  V5:  BUY SL 5%/2.5% (4h/1h) + breakeven on TP2
+  V6:  BUY SL 10%/5% (4h/1h), no trailing
+
+Multi-Position (same-side stacks, opposite closes all):
+  V2-V4: V4 rules + multi-position stacking
+  V2-V5: V5 rules + multi-position stacking
+  V2-V6: V6 rules + multi-position stacking
+
+SELL SL: always original from strategy (TIME_DECAY / FIXED_PCT).

@@ -1,0 +1,18 @@
+# Analysis data — exported from TimescaleDB, regenerate with \COPY (see docs)
+*.csv
+
+# Generated charts — regenerate by re-running the analyzers
+*.png
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# IDE
+.idea/
+*.iml
+
+# OS
+.DS_Store

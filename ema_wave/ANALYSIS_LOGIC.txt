@@ -1,0 +1,80 @@
+EMA Wave Trend-Following Strategy — Backtest Analysis
+=====================================================
+
+Strategy Overview (from application.conf):
+  - Ribbon: EMA(34) on High/Close/Low — defines trend channel
+  - Signal EMAs: EMA(8) fast + EMA(21) slow — momentum crossover
+  - Trend confirmation: 5+ consecutive bars above/below ribbon
+  - Crossover hold: 3 bars before monitoring pullback
+  - Entry triggers: reversal candle, ribbon midpoint, EMA21 confluence
+  - Volume confirmation: disabled
+  - SL: ATR_OFFSET (1.0x ATR below/above ribbon edge)
+  - Trailing SL: NONE
+  - Exit: EMA(8/21) crossover exit + ribbon close (3 consecutive bars inside)
+  - Regime filter: NONE
+  - Cooldown: 20 bars same-direction, 10 bars global
+
+Key Difference from Divergence+Momentum:
+  - No take-profit targets (TP1/TP2/TP3 are empty)
+  - Trend-following: hold position until opposite signal or SL hit
+  - Full position entry/exit (no 1/3 scaling at TPs)
+
+Backtest Configuration:
+  - Initial deposit: $100,000
+  - Risk per trade: 1% of current equity
+  - Position size = risk_amount / |entry - SL|
+  - Fallback SL distance (when SL absent): 10% of entry price
+  - Timeframes: 4h, 1d
+
+6 Strategy Variants:
+  V1-SL:    Single position, ATR_OFFSET SL, close on opposite signal or SL
+  V2-NoSL:  Single position, no SL, close only on opposite signal
+  V3-BE1R:  Single position, SL + move SL to breakeven after 1R profit
+  V4-BE2R:  Single position, SL + move SL to breakeven after 2R profit
+  V5-Multi: Multi-position, SL, close all on opposite signal
+  V6-MBE1R: Multi-position, SL + breakeven at 1R
+
+Position Sizing:
+  risk_amount = equity * 1%
+  sl_distance = |entry_price - sl_price|
+  position_size = risk_amount / sl_distance
+  If no SL: sl_distance = entry_price * 10% (conservative fallback)
+
+Single-Position Engine:
+  1. Signal fires → open position at signal candle close
+  2. Each subsequent candle:
+     a. If next signal arrives → close at new signal candle close
+     b. If SL hit → close at SL price
+     c. If BE threshold reached → move SL to entry price
+  3. End of data → close at last candle close
+
+Multi-Position Engine:
+  1. Same-direction signals → open additional position (stack)
+  2. Opposite signal → close ALL open positions at signal candle close
+  3. Each position has independent SL tracking
+  4. SL check on each candle for all open positions
+
+Breakeven Logic (V3-BE1R, V4-BE2R, V6-MBE1R):
+  - Track max favorable excursion (MFE) during trade
+  - When MFE >= N × SL_distance: move SL to entry price (breakeven)
+  - Prevents profitable trades from turning into losses
+  - 1R = 1× SL distance, 2R = 2× SL distance
+
+Statistics Computed:
+  - Total trades, wins, losses, win rate
+  - Total P&L, final equity, return %
+  - Average P&L per trade ($ and %)
+  - Average winning trade, average losing trade
+  - Profit factor (gross profit / gross loss)
+  - Maximum drawdown ($ and %)
+  - Stopped out count (SL hits)
+  - Breakeven stops count
+  - Opposite signal closes count
+
+Output Files:
+  results_{variant}_{interval}.csv   — Per-trade details
+  equity_{variant}_{interval}.csv    — Equity time series
+  equity_{variant}_{interval}_from{YYYY}.csv — Equity from start year
+  charts/equity_all_{interval}.png   — All variants overlaid
+  charts/equity_starts_{variant}_{interval}.png — Start year comparison
+  charts/signal_distribution_{interval}.png — Signal type breakdown
