@@ -175,8 +175,11 @@ themselves. So repair can turn a bar with a spurious non-positive `high` (an OHL
 artifact — `high` recorded below `low`/`open`/`close` by a data glitch, not a real quote) into
 a fully positive, internally consistent bar, but it can never repair away a genuinely
 non-positive `open`, `low` or `close` — `CL`'s actual −37.63 settlement is still caught
-regardless of ordering, because repair cannot touch any of those three fields. Running repair
-first means G1 judges the bars that will actually be traded — the repaired ones — so a
+regardless of ordering. `open` and `close` are never modified, and `low`'s widening
+(`min(low, open, close)`) can only move it further from positive or leave it unchanged —
+never raise a non-positive `low` back to positive. Only `high`'s `max()` widening moves in
+the direction that can cure a non-positive value, which is why the ordering matters at all.
+Running repair first means G1 judges the bars that will actually be traded — the repaired ones — so a
 `high < low` artifact that widening resolves into a fully positive bar is correctly not
 flagged as a negative-price series. Checking positivity before repairing would flag that
 artifact as a negative-price event it never was.

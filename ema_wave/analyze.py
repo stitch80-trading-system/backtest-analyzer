@@ -4,7 +4,8 @@ Backtest Analyzer — EMA Wave Trend-Following Strategy.
 
 Key differences from Divergence+Momentum:
 - No take-profit levels (TPs are empty) — trend-following holds until exit
-- Exit = opposite signal or stop-loss hit
+- Exit = opposite signal (a SIMULATOR convention — the engine itself emits no
+  exit signal, EXECUTION_MODEL.md §0/C1) or stop-loss hit
 - SL provided via ATR_OFFSET strategy from signal generator
 - Variants test different SL/trailing approaches
 
@@ -14,8 +15,11 @@ Strategy settings (from application.conf):
   Trend: 5 consecutive bars above/below ribbon
   Entry triggers: reversal candle, ribbon midpoint, EMA21 confluence
   SL: ATR_OFFSET (1.0x ATR below/above ribbon)
-  Trailing SL: NONE (current setting)
-  Exit: EMA crossover exit + ribbon close (3 consecutive bars inside)
+  Trailing SL: NONE
+  Engine exit signals: NONE — ema-crossover-exit and ribbon-close-exit are dead
+    config, read into AppConfig but referenced nowhere (EXECUTION_MODEL.md §0).
+    "Exit on opposite signal" above is this SIMULATOR's convention, not engine
+    behaviour.
 
 Initial deposit: $100,000
 Risk per trade: 1% of current equity
@@ -24,6 +28,7 @@ For trades without SL: sized as if SL = 10% (conservative fallback)
 """
 
 import csv
+import json
 import os
 import statistics
 from copy import deepcopy
@@ -39,6 +44,7 @@ from execution import MIN_STOP_FRAC, is_usable_stop, resolve_bar_exit
 from costs import fee_cost, funding_cost
 import registry
 import dataguards
+import report_json
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # CONFIGURATION
@@ -159,9 +165,13 @@ def _load_and_guard_candles(candle_path, symbol, interval, allow_nonpositive):
     below `low`/`open`/`close` by a data glitch, not a real quote) into a fully
     positive, internally consistent bar, but it can never repair away a
     genuinely non-positive `open`, `low` or `close` — CL's actual -37.63
-    settlement is caught by check_positive_prices regardless of ordering,
-    because repair cannot touch any of those three fields. Running repair
-    first means G1 judges the bars that will actually be traded — the repaired
+    settlement is caught by check_positive_prices regardless of ordering.
+    `open` and `close` are never modified, and `low`'s widening (`min(low,
+    open, close)`) can only move it further from positive or leave it
+    unchanged — never raise a non-positive `low` back to positive. Only
+    `high`'s `max()` widening moves in the direction that can cure a
+    non-positive value, which is why the ordering matters at all. Running
+    repair first means G1 judges the bars that will actually be traded — the repaired
     ones — so a `high < low` artifact that widening resolves into a fully
     positive bar is correctly NOT flagged as a negative-price series. Checking
     positivity BEFORE repairing would flag that artifact as a negative-price
@@ -889,6 +899,34 @@ def _segment_signal_counts(signals, seg_candle_time_idx):
     out_of_segment = sum(1 for s in signals if s['time'] not in seg_candle_time_idx)
     return len(signals) - out_of_segment, out_of_segment
 
+def _build_series_report_entry(symbol, interval, data_source, seg_candles, all_stats,
+                                repair_report, segments, segments_to_run, skipped_by_variant):
+    """
+    task 6.6 (EXECUTION_MODEL.md §6): one `series[]` entry (with its own nested
+    `variants[]`) for ONE segment actually run — the --json-out payload for one
+    (symbol, interval, segment) iteration of main()'s loop. Extracted out of
+    main() (which nothing may invoke — task-5-6-brief.md's hard constraint on
+    regenerating the ~150 git-ignored CSV/PNG artifacts) so this wiring is
+    testable on its own, the same reason `_data_quality_block` / `_segment_label`
+    / `_segment_signal_counts` above were already extracted.
+
+    `all_stats` is main()'s own `[(vname, stats), ...]` list (stats from
+    compute_stats, possibly None for a zero-trade variant). `skipped_by_variant`
+    is main()'s own `{vname: skipped_unusable_stop}` dict; this function reads
+    only V1-SL's count — the only engine_expressible variant (EXECUTION_MODEL.md
+    §0) — see report_json.build_series_entry's own docstring for the full
+    reasoning on why the series-level count is one variant's, not all six's.
+    """
+    variant_entries = [report_json.build_variant_entry(vname, stats, data_source)
+                        for vname, stats in all_stats]
+    return report_json.build_series_entry(
+        symbol=symbol, interval=interval, data_source=data_source,
+        candles=seg_candles, variants=variant_entries,
+        tier=report_json.lookup_tier(symbol, interval),
+        repair_report=repair_report, segments=segments, segments_to_run=segments_to_run,
+        skipped_unusable_stop=skipped_by_variant.get('V1-SL'),
+    )
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # CHARTING
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1006,12 +1044,20 @@ def main():
                              "default. Unset (default): resolved from --data-source and the interval "
                              "— 3 for venue at any interval (unchanged), 5 for proxy at 1d (covers a "
                              "Good-Friday-class closure) — see dataguards.resolve_max_gap_intervals.")
+    parser.add_argument('--json-out', default=None, dest='json_out',
+                        help="task 6.6 (EXECUTION_MODEL.md §6): also write a consolidated JSON report "
+                             "(report_json.build_report) to this path — one series[] entry (with its "
+                             "own variants[]) per segment actually run. Without this flag, behaviour "
+                             "is unchanged.")
     args = parser.parse_args()
     symbol = args.symbol
 
     base_dir = Path(__file__).parent
     chart_dir = base_dir / 'charts'
     chart_dir.mkdir(exist_ok=True)
+    # Accumulated only for --json-out (task 6.6) — one report_json.build_series_entry
+    # result per segment actually run, across both intervals. Untouched otherwise.
+    series_reports = []
 
     print(_symbol_banner(symbol))
     print(f'  Initial deposit: ${INITIAL_DEPOSIT:,.0f}')
@@ -1024,9 +1070,10 @@ def main():
     print(f'    Signal EMAs: EMA(8) fast, EMA(21) slow')
     print(f'    Trend: 5+ consecutive bars above/below ribbon')
     print(f'    Entry: reversal candle, ribbon midpoint, EMA21 confluence')
-    print(f'    SL: ATR_OFFSET (1.0x ATR)')
+    print(f'    SL: ATR_OFFSET (1.0x ATR), set once at the signal bar')
     print(f'    Trailing: NONE')
-    print(f'    Exit: EMA crossover + ribbon close (3 bars inside)')
+    print(f'    Engine exit signals: NONE (ema-crossover-exit/ribbon-close-exit are dead config,')
+    print(f'      EXECUTION_MODEL.md §0) — exit on opposite signal is a SIMULATOR convention')
     print()
 
     for interval in ['4h', '1d']:
@@ -1120,6 +1167,19 @@ def main():
                 stats = compute_stats(trades, f'{vname} ({VARIANTS[vname]["label"]})', listing.costs_modelled)
                 all_stats.append((vname, stats))
 
+            # task 6.6 (EXECUTION_MODEL.md §6): one series[] entry per segment
+            # actually run. Gated on --json-out (not unconditional) so a plain run
+            # touches no extra file (_build_series_report_entry's tier lookup reads
+            # docs/reports/2026-09-06-phase5-coverage.csv) and does no extra work —
+            # "without it, behaviour is unchanged" (task-5-6-brief.md) reads as
+            # "without it, nothing here runs at all", not merely "nothing here
+            # prints".
+            if args.json_out:
+                series_reports.append(_build_series_report_entry(
+                    symbol, interval, args.data_source, seg_candles, all_stats,
+                    repair_report, segments, segments_to_run, skipped_by_variant,
+                ))
+
             # Print summary table
             print(f'\n  {"Variant":<14} {"Trades":>7} {"Win%":>7} {"Final Eq":>14} {"Return%":>9} '
                   f'{"PF":>6} {"MaxDD$":>12} {"MaxDD%":>8} {"SL-Out":>7} {"BE":>4} {"Opp":>5}')
@@ -1197,6 +1257,26 @@ def main():
     print(f'  All results saved to: {base_dir}')
     print(f'  Charts saved to: {chart_dir}')
     print(f'{"="*80}')
+
+    if args.json_out:
+        # Deferred import: portfolio.py imports analyze.py's constants at ITS OWN
+        # top level (task-5-6-brief.md's module list), so analyze.py cannot import
+        # portfolio.py at ITS top level without a real cycle. Importing here is
+        # safe — main() only runs after this module has fully loaded — and is only
+        # needed for Caps()'s two default values, which document "what a portfolio
+        # run WOULD cap at" even though analyze.py itself never runs one here (this
+        # run's report carries no 'portfolio' key either way — report_json.
+        # build_report only adds it when a portfolio result is passed in).
+        from portfolio import Caps as _PortfolioCaps
+        report = report_json.build_report(
+            series=series_reports,
+            caps=_PortfolioCaps(),
+            initial_deposit=INITIAL_DEPOSIT,
+            risk_pct=RISK_PCT,
+        )
+        with open(args.json_out, 'w') as f:
+            json.dump(report, f, indent=2)
+        print(f'  JSON report written to: {args.json_out}')
 
 
 if __name__ == '__main__':

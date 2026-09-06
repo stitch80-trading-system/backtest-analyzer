@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""
+Consolidated JSON report — EMA Wave backtest. Binding spec: EXECUTION_MODEL.md §6.
+
+analyze.py keeps its per-name isolated run (one $100K account per instrument) for
+RANKING only — cross-instrument comparability is what it buys, and it is not a
+portfolio claim. This module assembles that per-name output, plus an optional
+portfolio.run_portfolio() result, into ONE consolidated object for cross-instrument
+and cross-run auditing.
+
+Deliberately free of any dependency on analyze.py or portfolio.py — the same
+division of labour execution.py/costs.py/registry.py/dataguards.py already keep
+(see their docstrings): every builder below takes plain values/dicts, so a caller
+supplies `initial_deposit`/`risk_pct` explicitly rather than this module importing
+analyze.INITIAL_DEPOSIT/RISK_PCT (which would also create an import cycle, since
+analyze.py imports this module for its --json-out flag).
+
+Field-shape decisions this module makes that the brief leaves open (documented here
+so a reviewer can weigh in — task-5-6-brief.md's Tests section calls out the
+ambiguity directly):
+
+  - `segments_discarded` is an INTEGER COUNT of discarded segments (len(segments) -
+    len(segments_to_run)), not a list of segment descriptors, even though
+    EXECUTION_MODEL.md §6's sketch writes `segments_discarded[]`. The brief's own
+    acceptance test spells out the two concrete values a caller must be able to
+    produce — "null when guards have not run vs 0 when they ran and found none" —
+    which only reads literally if the field is a number: `[] != 0`. Symmetric with
+    `ohlc_repairs` (unambiguously a count, RepairReport.bars_repaired), and the
+    per-segment span detail this would otherwise drop is already available from
+    analyze._data_quality_block's printed output, which task 6.6 does not change.
+  - series-level `skipped_unusable_stop` is a plain passthrough (int or None), not
+    a per-variant dict, even though the count is genuinely different per variant
+    (V2-NoSL never rejects one). This module does not choose which variant's count
+    it is — the caller does; analyze.py's --json-out wiring passes V1-SL's, the
+    only engine-expressible variant, since "signals the deployed engine could not
+    have taken" is the number that matters for that series (EXECUTION_MODEL.md §0).
+  - `universe_version` has no source yet: docs/reports/2026-09-06-phase5-coverage.csv
+    (the file the brief names) carries a `tier` column but no `universe_version`
+    column, and `universe_version` is itself a Phase 4 concept (a Postgres table,
+    universe-scale-up-plan.md) that has not been built. It is therefore always
+    None today — never guessed — until Phase 4 gives it a real source.
+"""
+
+import csv
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+# EXECUTION_MODEL.md §0: only V1-SL is engine-expressible — enter at the signal
+# bar close, one static stop, exit on reversal. The engine has no breakeven logic
+# and no multi-position support, so V2/V3/V4/V5/V6 describe behaviour the deployed
+# system cannot produce.
+ENGINE_EXPRESSIBLE_VARIANTS = {'V1-SL'}
+
+# "This repo" is backtest-analyzer (two levels up from this file: ema_wave/ ->
+# backtest-analyzer/); the coverage report lives in a sibling repo's docs/ tree —
+# same layout convention as registry.py's DEFAULT_CSV_PATH.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_COVERAGE_CSV = (_REPO_ROOT / '..' / 'docs' / 'reports' / '2026-09-06-phase5-coverage.csv').resolve()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# run{} — provenance
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def git_sha(cwd=None):
+    """
+    `git rev-parse HEAD`, or None if git is unavailable for any reason (git not
+    installed, `cwd` not inside a repo, any non-zero exit) — never a fabricated
+    value (task-5-6-brief.md). Defaults `cwd` to this file's own directory (not
+    the caller's process cwd) so the result doesn't depend on where the caller
+    happens to be running from.
+    """
+    if cwd is None:
+        cwd = Path(__file__).resolve().parent
+    try:
+        result = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], cwd=cwd, capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    sha = result.stdout.strip()
+    return sha or None
+
+
+def lookup_tier(symbol, interval, csv_path=DEFAULT_COVERAGE_CSV):
+    """
+    `tier` for (symbol, interval) from the Phase 5 coverage report, or None if the
+    file is absent or the pair isn't in it (task-5-6-brief.md: "never guess a
+    tier"). The file has one row per (symbol, interval, data_source) with no
+    duplicate (symbol, interval) pairs (verified against the real file — 223 rows,
+    zero collisions), so matching on (symbol, interval) alone is unambiguous.
+    """
+    path = Path(csv_path)
+    if not path.exists():
+        return None
+    with open(path, newline='') as f:
+        for row in csv.DictReader(f):
+            if row.get('symbol') == symbol and row.get('interval') == interval:
+                return row.get('tier') or None
+    return None
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _caps_dict(caps):
+    """Accepts either a Caps dataclass instance or a plain dict — build_report's
+    caller may be a test constructing caps inline without importing portfolio.py."""
+    if isinstance(caps, dict):
+        return dict(caps)
+    return {'max_concurrent_positions': caps.max_concurrent_positions,
+            'max_positions_per_cluster': caps.max_positions_per_cluster}
+
+
+def build_run_block(caps, initial_deposit, risk_pct, universe_version=None, git_sha_value=None):
+    """
+    The `run` block (EXECUTION_MODEL.md §6). `git_sha_value`: pass an already-
+    resolved value (e.g. from this module's own git_sha()) — None here means
+    "unavailable", exactly like git_sha() itself returns, so a caller in a repo
+    with no git simply passes None through rather than this function fabricating
+    one.
+    """
+    return {
+        'generated_at': _now_iso(),
+        'git_sha': git_sha_value,
+        'config': {
+            'initial_deposit': initial_deposit,
+            'risk_pct': risk_pct,
+            'caps': _caps_dict(caps),
+        },
+        'universe_version': universe_version,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# series[] / variants[]
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _iso(value):
+    """ISO-8601 string for a datetime-like value; passes through anything else
+    (including the plain ints test fixtures use for `time`) unchanged."""
+    return value.isoformat() if hasattr(value, 'isoformat') else value
+
+
+def build_variant_entry(name, stats, data_source):
+    """
+    One `variants[]` element for a series entry (EXECUTION_MODEL.md §6 / §0).
+
+    `engine_expressible` is True only for V1-SL. `may_gate_capital` is
+    `engine_expressible AND data_source == 'venue'` — a single formula, not a
+    special-cased branch, so a proxy series (data_source == 'proxy') carries
+    may_gate_capital: false UNCONDITIONALLY, for every variant including V1-SL,
+    regardless of tier or signal count (task-5-6-brief.md) — there is no input
+    this formula can be given that makes a proxy series' block read True.
+
+    `stats` is compute_stats()'s own return, embedded as `metrics` unchanged
+    except for one added field, `data_source` (compute_stats already sets
+    `costs_modelled` from the listing it was called with) — "every metrics block
+    carries costs_modelled and data_source" (task-5-6-brief.md). `stats` is None
+    when there were zero trades (compute_stats' own convention for that); this
+    function passes that through as `metrics: null` rather than inventing a
+    zero-trade metrics shape compute_stats doesn't produce.
+    """
+    engine_expressible = name in ENGINE_EXPRESSIBLE_VARIANTS
+    may_gate_capital = engine_expressible and data_source == 'venue'
+
+    if stats is not None:
+        metrics = dict(stats)
+        metrics['data_source'] = data_source
+    else:
+        metrics = None
+
+    return {
+        'name': name,
+        'engine_expressible': engine_expressible,
+        'may_gate_capital': may_gate_capital,
+        'metrics': metrics,
+    }
+
+
+def build_series_entry(symbol, interval, data_source, candles, variants,
+                        tier=None, repair_report=None, segments=None, segments_to_run=None,
+                        skipped_unusable_stop=None):
+    """
+    One `series[]` element (EXECUTION_MODEL.md §6), with a nested `variants[]` —
+    "variants[] per series" (task-5-6-brief.md).
+
+    `segments_discarded` / `ohlc_repairs` are None ("not checked") unless the data
+    guards actually ran for this series (task-5-6-brief.md: "emit actual numbers
+    where the guards ran, and null only where they genuinely did not"):
+      - `ohlc_repairs`: pass `repair_report` (a dataguards.RepairReport) to get
+        its bars_repaired count; None if not passed.
+      - `segments_discarded`: pass BOTH `segments` (every Segment
+        dataguards.segment_series found) and `segments_to_run` (the subset
+        actually run, e.g. analyze._select_segments' result) to get
+        len(segments) - len(segments_to_run); None if either is missing. `0`
+        means "the guards ran and nothing was discarded" — never conflate the
+        two null/0 cases (see the module docstring for why this is a count, not
+        a list of the discarded spans).
+
+    `skipped_unusable_stop` is a plain passthrough (int or None) — see the module
+    docstring for which run's count the caller is expected to supply.
+    """
+    ohlc_repairs = repair_report.bars_repaired if repair_report is not None else None
+
+    if segments is not None and segments_to_run is not None:
+        segments_discarded = len(segments) - len(segments_to_run)
+    else:
+        segments_discarded = None
+
+    return {
+        'symbol': symbol,
+        'interval': interval,
+        'data_source': data_source,
+        'tier': tier,
+        'bars': len(candles),
+        'first_bar': _iso(candles[0]['time']) if candles else None,
+        'last_bar': _iso(candles[-1]['time']) if candles else None,
+        'segments_discarded': segments_discarded,
+        'ohlc_repairs': ohlc_repairs,
+        'skipped_unusable_stop': skipped_unusable_stop,
+        'variants': variants,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# portfolio{}
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _sanitize(value):
+    """
+    Recursively convert datetime-like leaves to ISO-8601 strings so the result is
+    directly json.dumps()-safe with no custom encoder — applied to
+    portfolio.run_portfolio()'s return, whose trades/equity_curve/rejected_signals
+    carry whatever `time` type the input series used (a real datetime in
+    production, a plain int in this package's own tests). Passes through dict/list
+    structure and every other value (including ints) unchanged.
+    """
+    if isinstance(value, dict):
+        return {k: _sanitize(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize(v) for v in value]
+    if hasattr(value, 'isoformat'):
+        return value.isoformat()
+    return value
+
+
+def build_portfolio_block(portfolio_result):
+    """
+    The `portfolio` block (EXECUTION_MODEL.md §6) from portfolio.run_portfolio()'s
+    return dict — every field carried through, `time`-bearing structures
+    JSON-sanitized (see _sanitize). Omit this block entirely from the report when
+    there was no portfolio run (build_report's `portfolio=None`, the default).
+    """
+    return {
+        'caps': _sanitize(portfolio_result['caps']),
+        'equity_curve': _sanitize(portfolio_result['equity_curve']),
+        'trades': _sanitize(portfolio_result['trades']),
+        'rejected_signals': _sanitize(portfolio_result['rejected_signals']),
+        'metrics': _sanitize(portfolio_result['metrics']),
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# The consolidated object
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def build_report(series, caps, initial_deposit, risk_pct, portfolio=None,
+                  universe_version=None, git_sha_value=...):
+    """
+    The full consolidated object (EXECUTION_MODEL.md §6): `run`, `series[]` (each
+    already carrying its own `variants[]` — see build_series_entry), and
+    `portfolio` (task-5-6-brief.md: "omitted if no portfolio run" — so the key is
+    absent, not null, when `portfolio` is None).
+
+    `git_sha_value`: defaults to calling this module's own git_sha() (against the
+    real repo); pass an explicit value (including None, to simulate "unavailable")
+    to override — see test_report_json.py's git-unavailable case.
+
+    The result is a plain dict of JSON-native types (str/int/float/bool/None/
+    dict/list only) — `series`/`portfolio` are sanitized defensively even though
+    their own builders already should have produced JSON-native values, so this
+    function's OWN invariant ("the emitted object round-trips through json.loads")
+    does not silently depend on every caller of the lower-level builders getting
+    that right.
+    """
+    resolved_git_sha = git_sha() if git_sha_value is ... else git_sha_value
+
+    report = {
+        'run': build_run_block(caps, initial_deposit, risk_pct, universe_version, resolved_git_sha),
+        'series': _sanitize(series),
+    }
+    if portfolio is not None:
+        report['portfolio'] = _sanitize(portfolio)
+    return report

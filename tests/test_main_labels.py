@@ -19,6 +19,7 @@ from conftest import bar, signal
 
 from analyze import (
     INITIAL_DEPOSIT,
+    _build_series_report_entry,
     _cost_table_header,
     _data_quality_block,
     _equity_filename,
@@ -557,3 +558,100 @@ def test_segment_signal_counts_sum_to_total_signals():
     in_segment, out_of_segment = _segment_signal_counts(signals, seg_candle_time_idx)
 
     assert in_segment + out_of_segment == len(signals)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# _build_series_report_entry (task 6.6, EXECUTION_MODEL.md §6) — the --json-out
+# wiring extracted out of main() itself, which nothing may invoke
+# (task-5-6-brief.md's hard constraint on regenerating the ~150 git-ignored
+# CSV/PNG artifacts). Same reasoning as every other test in this file: exercise
+# the small pure function main() calls, never main() itself.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _fake_stats(**overrides):
+    """A compute_stats()-shaped dict — only the fields report_json.build_variant_entry
+    actually touches (costs_modelled) need a real value; the rest are filler."""
+    stats = {
+        'label': 'test', 'total': 2, 'wins': 1, 'losses': 1, 'win_rate': 50.0,
+        'total_pnl': 10.0, 'final_equity': INITIAL_DEPOSIT + 10.0, 'return_pct': 0.01,
+        'avg_pnl': 5.0, 'avg_pnl_pct': 0.005, 'avg_win': 15.0, 'avg_loss': 5.0,
+        'profit_factor': 3.0, 'max_dd': 1.0, 'max_dd_pct': 0.001,
+        'stopped': 1, 'be_stops': 0, 'opposite': 1,
+        'costs_modelled': True, 'total_fees': 0.1, 'total_funding': 0.0,
+    }
+    stats.update(overrides)
+    return stats
+
+
+def test_build_series_report_entry_wires_variant_stats_and_data_quality_together():
+    """
+    The only place that combines one segment's per-variant stats with its G2/G3
+    guard results into one report_json series[] entry — 'NOTASYMBOL' (the same
+    definitely-absent placeholder test_registry.py uses) keeps the tier assertion
+    independent of what happens to be in the real coverage CSV.
+    """
+    candles = [bar(datetime(2024, 1, 1) + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(3)]
+    repair_report = RepairReport(bars_checked=3, bars_repaired=1, first_examples=[])
+    segments = segment_series(candles, '4h', data_source='venue')
+
+    all_stats = [('V1-SL', _fake_stats()), ('V3-BE1R', None)]  # V3-BE1R: zero trades
+    skipped_by_variant = {'V1-SL': 3, 'V3-BE1R': 0}
+
+    entry = _build_series_report_entry(
+        'NOTASYMBOL', '4h', 'venue', candles, all_stats,
+        repair_report, segments, segments, skipped_by_variant,
+    )
+
+    assert entry['symbol'] == 'NOTASYMBOL'
+    assert entry['interval'] == '4h'
+    assert entry['data_source'] == 'venue'
+    assert entry['tier'] is None  # not in the real coverage CSV — never guessed
+    assert entry['bars'] == 3
+    assert entry['ohlc_repairs'] == 1
+    assert entry['segments_discarded'] == 0  # segments_to_run == segments here
+    assert [v['name'] for v in entry['variants']] == ['V1-SL', 'V3-BE1R']
+    assert entry['variants'][0]['engine_expressible'] is True
+    assert entry['variants'][0]['may_gate_capital'] is True
+    assert entry['variants'][0]['metrics']['data_source'] == 'venue'
+    assert entry['variants'][1]['engine_expressible'] is False
+    assert entry['variants'][1]['metrics'] is None  # None stats pass through as null
+
+
+def test_build_series_report_entry_skipped_unusable_stop_is_v1_sl_specifically():
+    """
+    task-5-6-brief.md: series-level skipped_unusable_stop is V1-SL's count, not
+    some other variant's — swapping which variant carries the larger number must
+    change the result, proving it isn't reading total/max/whichever-is-first.
+    """
+    candles = [bar(datetime(2024, 1, 1) + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(2)]
+    repair_report = RepairReport(bars_checked=2, bars_repaired=0, first_examples=[])
+    segments = segment_series(candles, '4h', data_source='venue')
+    all_stats = [('V1-SL', _fake_stats()), ('V2-NoSL', _fake_stats())]
+
+    entry_a = _build_series_report_entry(
+        'NOTASYMBOL', '4h', 'venue', candles, all_stats, repair_report, segments, segments,
+        skipped_by_variant={'V1-SL': 7, 'V2-NoSL': 1},
+    )
+    entry_b = _build_series_report_entry(
+        'NOTASYMBOL', '4h', 'venue', candles, all_stats, repair_report, segments, segments,
+        skipped_by_variant={'V1-SL': 1, 'V2-NoSL': 7},
+    )
+
+    assert entry_a['skipped_unusable_stop'] == 7
+    assert entry_b['skipped_unusable_stop'] == 1
+
+
+def test_build_series_report_entry_segments_discarded_null_when_guards_not_passed():
+    """analyze.py always has real segments/segments_to_run once G2 has run, but
+    the field must still read null if a future caller ever omits them — the
+    null/0 distinction report_json.build_series_entry owns must survive this
+    wiring layer, not get coerced into 0 here."""
+    candles = [bar(datetime(2024, 1, 1) + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(2)]
+    repair_report = RepairReport(bars_checked=2, bars_repaired=0, first_examples=[])
+
+    entry = _build_series_report_entry(
+        'NOTASYMBOL', '4h', 'venue', candles, [('V1-SL', _fake_stats())],
+        repair_report, segments=None, segments_to_run=None, skipped_by_variant={'V1-SL': 0},
+    )
+
+    assert entry['segments_discarded'] is None

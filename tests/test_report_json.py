@@ -1,0 +1,232 @@
+"""
+Tests for report_json.py — the consolidated JSON report. Binding spec:
+EXECUTION_MODEL.md §6, task-5-6-brief.md.
+"""
+
+import json
+from datetime import datetime
+
+import report_json
+from analyze import VARIANTS, compute_stats
+from dataguards import RepairReport, Segment
+from portfolio import Caps, SeriesInput, run_portfolio
+from registry import Listing
+
+
+def _trade(pnl, status, equity, gross_pnl=None):
+    return {
+        'time': 0, 'side': 'BUY', 'type': 'TEST', 'entry': 100, 'sl': 90,
+        'close_price': 100, 'pos_size': 1.0,
+        'gross_pnl': gross_pnl if gross_pnl is not None else pnl,
+        'fee_cost': 0.0, 'funding_cost': 0.0, 'pnl': pnl, 'pnl_pct': 0.0,
+        'equity': equity, 'status': status,
+    }
+
+
+def _candles(n=2):
+    return [
+        {'time': datetime(2024, 1, i + 1), 'open': 1.0, 'high': 2.0, 'low': 0.5, 'close': 1.5}
+        for i in range(n)
+    ]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# The emitted object round-trips through json.loads
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_build_report_round_trips_through_json_loads():
+    stats_v1 = compute_stats([_trade(100.0, 'Closed by opposite signal', 100_100.0)], 'V1', costs_modelled=True)
+    variants = [report_json.build_variant_entry('V1-SL', stats_v1, 'venue')]
+    candles = _candles(2)
+    series = [report_json.build_series_entry(
+        symbol='BTCUSDT', interval='4h', data_source='venue',
+        candles=candles, variants=variants, tier='Tier A',
+    )]
+
+    report = report_json.build_report(
+        series=series, caps={'max_concurrent_positions': 10, 'max_positions_per_cluster': 2},
+        initial_deposit=100_000.0, risk_pct=0.01, git_sha_value='deadbeefcafe',
+    )
+
+    decoded = json.loads(json.dumps(report))  # must not raise
+
+    assert decoded['run']['git_sha'] == 'deadbeefcafe'
+    assert decoded['run']['config']['initial_deposit'] == 100_000.0
+    assert decoded['run']['config']['risk_pct'] == 0.01
+    assert decoded['run']['config']['caps'] == {'max_concurrent_positions': 10, 'max_positions_per_cluster': 2}
+    assert decoded['run']['universe_version'] is None  # no source exists yet — see module docstring
+    assert decoded['series'][0]['symbol'] == 'BTCUSDT'
+    assert decoded['series'][0]['first_bar'] == '2024-01-01T00:00:00'
+    assert decoded['series'][0]['variants'][0]['name'] == 'V1-SL'
+    assert 'portfolio' not in decoded  # omitted — no portfolio run was passed in
+
+
+def test_portfolio_block_from_a_real_run_portfolio_round_trips_with_datetime_times():
+    """
+    portfolio.run_portfolio()'s trades/equity_curve/rejected_signals carry whatever
+    `time` type the input series used — a real datetime in production, not the
+    plain ints test_portfolio.py uses for its own ordering tests. Chains an actual
+    run_portfolio() call (real datetimes) through build_portfolio_block into
+    build_report and checks the WHOLE object round-trips — the end-to-end check
+    task-5-6-brief.md asks for, built from real module calls rather than a
+    hand-typed portfolio-result dict.
+    """
+    listing = Listing(underlying='AAA', venue='binance', wire_symbol='AAA', family='crypto',
+                       cluster_id='c1', fee_bps=0.0, funding_apr=0.0, funding_sd=1.0,
+                       is_primary=True, costs_modelled=True)
+    t0, t1 = datetime(2024, 1, 1), datetime(2024, 1, 2)
+    signals = [{'time': t0, 'signal': 'BUY', 'signal_type': 'TEST', 'close': 100.0,
+                'sl_price': 90.0, 'sl_strategy': 'ATR_OFFSET', 'sl_pct': None}]
+    candles = [
+        {'time': t0, 'open': 100.0, 'high': 101.0, 'low': 99.0, 'close': 100.0},
+        {'time': t1, 'open': 100.0, 'high': 105.0, 'low': 98.0, 'close': 103.0},  # last bar -> EOD close
+    ]
+    series_inputs = [SeriesInput('AAA', '4h', listing, signals, candles)]
+
+    portfolio_result = run_portfolio(series_inputs, VARIANTS['V1-SL'])
+    assert len(portfolio_result['trades']) == 1  # sanity: the scenario actually produced a trade
+
+    report = report_json.build_report(
+        series=[], caps=Caps(), initial_deposit=100_000.0, risk_pct=0.01,
+        portfolio=report_json.build_portfolio_block(portfolio_result), git_sha_value=None,
+    )
+
+    decoded = json.loads(json.dumps(report))  # must not raise despite raw datetime `time` values
+
+    assert decoded['portfolio']['trades'][0]['time'] == t0.isoformat()
+    assert decoded['portfolio']['trades'][0]['symbol'] == 'AAA'
+    assert decoded['portfolio']['equity_curve'][0]['time'] == t1.isoformat()
+    assert decoded['portfolio']['metrics']['total'] == 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# A proxy series carries may_gate_capital: false unconditionally
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_proxy_series_may_gate_capital_is_false_even_with_a_tier_a_series():
+    stats = compute_stats([_trade(10.0, 'Closed by opposite signal', 100_010.0)], 'V1', costs_modelled=False)
+    variant = report_json.build_variant_entry('V1-SL', stats, data_source='proxy')
+
+    assert variant['engine_expressible'] is True   # V1-SL IS engine-expressible...
+    assert variant['may_gate_capital'] is False    # ...but data_source='proxy' still wins, unconditionally
+
+    series = report_json.build_series_entry(
+        symbol='GOLD', interval='1d', data_source='proxy',
+        candles=_candles(2), variants=[variant], tier='Tier A',  # Tier A on purpose — tier must not matter
+    )
+    assert series['tier'] == 'Tier A'
+    assert series['variants'][0]['may_gate_capital'] is False
+    assert series['variants'][0]['metrics']['data_source'] == 'proxy'
+    assert series['variants'][0]['metrics']['costs_modelled'] is False
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# engine_expressible
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_engine_expressible_true_only_for_v1_sl():
+    v1 = report_json.build_variant_entry('V1-SL', None, 'venue')
+    v3 = report_json.build_variant_entry('V3-BE1R', None, 'venue')
+
+    assert v1['engine_expressible'] is True
+    assert v3['engine_expressible'] is False
+    assert v1['may_gate_capital'] is True    # engine_expressible AND data_source == 'venue'
+    assert v3['may_gate_capital'] is False   # not engine_expressible, regardless of data_source
+    assert v1['metrics'] is None  # stats=None (zero trades) passes through as metrics: null
+    assert v3['metrics'] is None
+
+
+def test_engine_expressible_false_for_every_other_variant():
+    """V2/V4/V5/V6 are research variants too (EXECUTION_MODEL.md §0) — V3 alone
+    isn't a special case."""
+    for name in VARIANTS:
+        if name == 'V1-SL':
+            continue
+        variant = report_json.build_variant_entry(name, None, 'venue')
+        assert variant['engine_expressible'] is False, name
+        assert variant['may_gate_capital'] is False, name
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# segments_discarded / ohlc_repairs — null vs 0 vs a real count
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_segments_discarded_and_ohlc_repairs_null_when_guards_did_not_run():
+    entry = report_json.build_series_entry(
+        symbol='X', interval='4h', data_source='venue', candles=_candles(1), variants=[])
+    assert entry['segments_discarded'] is None
+    assert entry['ohlc_repairs'] is None
+
+
+def test_segments_discarded_and_ohlc_repairs_zero_when_guards_ran_and_found_none():
+    clean_report = RepairReport(bars_checked=1, bars_repaired=0, first_examples=[])
+    one_segment = [Segment(start_idx=0, end_idx=0,
+                            start_time=datetime(2024, 1, 1), end_time=datetime(2024, 1, 1), bars=1)]
+
+    entry = report_json.build_series_entry(
+        symbol='X', interval='4h', data_source='venue', candles=_candles(1), variants=[],
+        repair_report=clean_report, segments=one_segment, segments_to_run=one_segment,
+    )
+    assert entry['segments_discarded'] == 0
+    assert entry['ohlc_repairs'] == 0
+
+
+def test_segments_discarded_and_ohlc_repairs_report_a_real_nonzero_count():
+    """Not conflated with each other (task-5-6-brief.md): a series can have real
+    repairs with zero discarded segments, or vice versa, independently."""
+    dirty_report = RepairReport(bars_checked=5, bars_repaired=3, first_examples=[])
+    kept = [Segment(start_idx=0, end_idx=0, start_time=datetime(2024, 1, 1), end_time=datetime(2024, 1, 1), bars=1)]
+    discarded = Segment(start_idx=1, end_idx=1, start_time=datetime(2024, 1, 2), end_time=datetime(2024, 1, 2), bars=1)
+
+    # Real repairs, but nothing discarded (segments_to_run covers everything found):
+    repaired_only = report_json.build_series_entry(
+        symbol='X', interval='4h', data_source='venue', candles=_candles(1), variants=[],
+        repair_report=dirty_report, segments=kept, segments_to_run=kept,
+    )
+    assert repaired_only['ohlc_repairs'] == 3
+    assert repaired_only['segments_discarded'] == 0
+
+    # One discarded segment, but repair_report not passed (ohlc_repairs stays null):
+    discarded_only = report_json.build_series_entry(
+        symbol='X', interval='4h', data_source='venue', candles=_candles(1), variants=[],
+        segments=kept + [discarded], segments_to_run=kept,
+    )
+    assert discarded_only['segments_discarded'] == 1
+    assert discarded_only['ohlc_repairs'] is None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# git_sha — null rather than fabricated when unavailable
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_git_sha_returns_none_outside_a_git_repository(tmp_path):
+    """
+    Real, unmocked unavailability: `cwd` pointed at a pytest tmp_path (no .git
+    ancestor — verified live: `git rev-parse HEAD` there exits 128 with "not a
+    git repository" on stderr, no exception) makes git_sha() return None, never a
+    fabricated value (task-5-6-brief.md).
+    """
+    assert report_json.git_sha(cwd=tmp_path) is None
+
+
+def test_git_sha_returns_the_real_head_inside_this_repo():
+    """Positive-path sanity check, against this file's own repo."""
+    sha = report_json.git_sha()
+    assert sha is not None
+    assert len(sha) == 40
+    assert all(c in '0123456789abcdef' for c in sha)
+
+
+def test_build_report_git_sha_is_none_when_explicitly_unavailable():
+    report = report_json.build_report(
+        series=[], caps=Caps(), initial_deposit=100_000.0, risk_pct=0.01, git_sha_value=None)
+    assert report['run']['git_sha'] is None
+    json.dumps(report)  # still round-trips with a None git_sha
+
+
+def test_build_report_resolves_git_sha_itself_when_not_overridden():
+    """git_sha_value defaults to calling this module's own git_sha() against the
+    real repo, not None-by-default — the override exists for tests to simulate
+    unavailability, not to make every caller pass it explicitly."""
+    report = report_json.build_report(series=[], caps=Caps(), initial_deposit=100_000.0, risk_pct=0.01)
+    assert report['run']['git_sha'] == report_json.git_sha()
