@@ -16,6 +16,16 @@ class UnknownInterval(Exception):
     """Raised by bar_hours for any interval not in BAR_HOURS. No default."""
 
 
+class UnknownSide(Exception):
+    """
+    Raised by funding_cost for any side not in {'BUY', 'SELL'} on a cost-modelled
+    listing. No default — falling through to the short branch (the old `1.0 if side
+    == 'BUY' else -1.0`) would silently flip the sign of the funding charge for
+    anything misspelled or differently-cased ('buy', 'LONG', ...), turning a real
+    charge into a credit with no test able to catch it (task-4-findings-r1.md I2).
+    """
+
+
 def bar_hours(interval: str) -> float:
     if interval not in BAR_HOURS:
         raise UnknownInterval(interval)
@@ -59,12 +69,22 @@ def funding_cost(listing, interval, side, size, bar_closes) -> float:
     x) passes exactly x - e closes here, one bar-rate each.
 
     `side == 'BUY'` pays (a positive charge); `side == 'SELL'` receives (a
-    negative charge, i.e. a credit) the same positive funding_apr. 0.0 when the
-    listing doesn't model costs (a proxy/Tier B series) — checked before touching
-    `interval`, so a proxy listing never needs a valid interval to return 0.0.
+    negative charge, i.e. a credit) the same positive funding_apr. Any other
+    `side` raises UnknownSide (task-4-findings-r1.md I2) rather than silently
+    falling to the short branch — a sign flip on a value no test could catch.
+
+    0.0 when the listing doesn't model costs (a proxy/Tier B series) — checked
+    before touching `interval` OR `side`, so a proxy listing never needs a valid
+    interval, nor a recognised side, to return 0.0: the answer is 0.0 regardless
+    of either, so neither is validated.
     """
     if not listing.costs_modelled:
         return 0.0
-    sign = 1.0 if side == 'BUY' else -1.0
+    if side == 'BUY':
+        sign = 1.0
+    elif side == 'SELL':
+        sign = -1.0
+    else:
+        raise UnknownSide(side)
     rate = funding_rate_per_bar(listing, interval)
     return sum(sign * rate * close * size for close in bar_closes)

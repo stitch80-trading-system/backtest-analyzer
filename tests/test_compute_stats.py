@@ -4,6 +4,8 @@ Tests for analyze.compute_stats: the stopped/be_stops bucket fix (task-4-brief.m
 cost model (EXECUTION_MODEL.md §2, task 6.4).
 """
 
+import pytest
+
 from analyze import INITIAL_DEPOSIT, compute_stats
 
 
@@ -79,3 +81,34 @@ def test_compute_stats_costs_modelled_false_is_reported():
     assert stats['costs_modelled'] is False
     assert stats['total_fees'] == 0.0
     assert stats['total_funding'] == 0.0
+
+
+def test_missing_fee_or_funding_cost_key_raises_keyerror():
+    """
+    I3 (task-4-findings-r1.md): before the fix, `t.get('fee_cost', 0.0)` /
+    `t.get('funding_cost', 0.0)` silently under-reported costs for any trade
+    record missing one of these keys — e.g. task 6.5's portfolio trade records —
+    printing "CostsModelled True / TotalFees $0.00" as if modelled and negligible
+    when it is neither. Every engine sets both keys on every trade dict, so a
+    KeyError on a record that doesn't is the correct outcome, not a silent 0.0.
+    """
+    trade_missing_fee_cost = {
+        'time': 0, 'side': 'BUY', 'type': 'TEST', 'entry': 100, 'sl': 90,
+        'close_price': 100, 'pos_size': 1.0, 'gross_pnl': 10.0,
+        # 'fee_cost' deliberately omitted
+        'funding_cost': 0.0, 'pnl': 10.0, 'pnl_pct': 0.0,
+        'equity': INITIAL_DEPOSIT, 'status': 'Closed by opposite signal',
+    }
+    with pytest.raises(KeyError):
+        compute_stats([trade_missing_fee_cost], 'test', costs_modelled=True)
+
+    trade_missing_funding_cost = {
+        'time': 0, 'side': 'BUY', 'type': 'TEST', 'entry': 100, 'sl': 90,
+        'close_price': 100, 'pos_size': 1.0, 'gross_pnl': 10.0,
+        'fee_cost': 0.0,
+        # 'funding_cost' deliberately omitted
+        'pnl': 10.0, 'pnl_pct': 0.0,
+        'equity': INITIAL_DEPOSIT, 'status': 'Closed by opposite signal',
+    }
+    with pytest.raises(KeyError):
+        compute_stats([trade_missing_funding_cost], 'test', costs_modelled=True)

@@ -9,6 +9,9 @@ the Phase 5 coverage report", so exercising the actual seed data (rather than a
 synthetic stand-in) is the point of these tests.
 """
 
+import re
+from pathlib import Path
+
 import pytest
 
 from registry import UnknownListing, lookup
@@ -87,3 +90,53 @@ def test_missing_csv_raises_with_resolved_path_in_message(monkeypatch):
 
     with pytest.raises(FileNotFoundError, match=r'/definitely/does/not/exist/universe-2026-09-02\.csv'):
         lookup('BTCUSDT', 'venue')
+
+
+def test_missing_csv_with_relative_override_reports_resolved_absolute_path(monkeypatch):
+    """
+    M1 (task-4-findings-r1.md): a RELATIVE TRADING_REGISTRY_CSV must still report
+    the RESOLVED (absolute) path in the FileNotFoundError, not the relative string
+    as typed — brief §1 asks for the resolved path. Before the fix, `_csv_path()`
+    returned `Path(override)` unresolved, so this exact case printed the relative
+    string verbatim.
+    """
+    relative_path = 'definitely-does-not-exist/universe-2026-09-02.csv'
+    monkeypatch.setenv('TRADING_REGISTRY_CSV', relative_path)
+    expected_resolved = str(Path(relative_path).resolve())
+    assert not expected_resolved.startswith(relative_path)  # sanity: resolution actually changed it
+
+    with pytest.raises(FileNotFoundError, match=re.escape(expected_resolved)):
+        lookup('BTCUSDT', 'venue')
+
+
+def test_lookup_raises_when_more_than_one_row_matches(monkeypatch, tmp_path):
+    """
+    M2 (task-4-findings-r1.md): today's seed file has no duplicate (venue,
+    wire_symbol) pairs (verified by inspection, per task-4-brief.md), but lookup
+    must not silently return the first of several if a regenerated seed or Phase
+    4's swap ever introduces one. Build a synthetic CSV with a genuine duplicate
+    (venue=Binance, wire_symbol=BTC twice) and assert it raises rather than
+    picking either row.
+    """
+    csv_path = tmp_path / 'dup-universe.csv'
+    header = 'underlying,venue,wire_symbol,family,cluster,fee_bps_roundtrip,funding_apr_pct,funding_sd,is_primary\n'
+    row_a = 'BTC,Binance,BTC,crypto,crypto-complex,10,9.3,2,True\n'
+    row_b = 'BTC,Binance,BTC,crypto,crypto-complex,11,9.3,2,False\n'  # same (venue, wire_symbol), different fee
+    csv_path.write_text(header + row_a + row_b)
+    monkeypatch.setenv('TRADING_REGISTRY_CSV', str(csv_path))
+
+    with pytest.raises(UnknownListing):
+        lookup('BTCUSDT', 'venue')
+
+
+def test_lookup_still_resolves_normally_with_exactly_one_match(monkeypatch, tmp_path):
+    """Guard against a fix that's too strict: a synthetic single-row CSV must still resolve."""
+    csv_path = tmp_path / 'single-universe.csv'
+    header = 'underlying,venue,wire_symbol,family,cluster,fee_bps_roundtrip,funding_apr_pct,funding_sd,is_primary\n'
+    row = 'BTC,Binance,BTC,crypto,crypto-complex,10,9.3,2,True\n'
+    csv_path.write_text(header + row)
+    monkeypatch.setenv('TRADING_REGISTRY_CSV', str(csv_path))
+
+    listing = lookup('BTCUSDT', 'venue')
+    assert listing.venue == 'binance'
+    assert listing.fee_bps == 10.0

@@ -4,7 +4,7 @@ Tests for costs.py — the fee/funding cost model. Binding spec: EXECUTION_MODEL
 
 import pytest
 
-from costs import UnknownInterval, bar_hours, fee_cost, funding_cost, funding_rate_per_bar
+from costs import UnknownInterval, UnknownSide, bar_hours, fee_cost, funding_cost, funding_rate_per_bar
 from registry import Listing
 
 
@@ -97,6 +97,42 @@ def test_negative_funding_apr_flips_both_sides():
     assert long_cost < 0    # long now receives, since the underlying rate is negative
     assert short_cost > 0   # short now pays
     assert long_cost == pytest.approx(-short_cost)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# funding — unrecognised side (I2)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_unrecognised_side_raises_instead_of_silently_becoming_a_short():
+    """
+    I2 (task-4-findings-r1.md): before the fix, `sign = 1.0 if side == 'BUY' else
+    -1.0` meant ANY side other than exactly 'BUY' fell to the short branch. A
+    future caller passing 'buy' (lowercase) or 'LONG' would book a funding CREDIT
+    for what is actually a long — a silent sign flip. Must raise instead.
+    """
+    listing = _listing(funding_apr=10.0)
+
+    for bad_side in ('buy', 'Buy', 'LONG', 'SHORT', '', 'BUYY', None):
+        with pytest.raises(UnknownSide):
+            funding_cost(listing, '4h', bad_side, size=1.0, bar_closes=[100.0])
+
+
+def test_sell_still_works_after_the_unrecognised_side_guard():
+    """Guard against a fix that's too strict: 'SELL' must still resolve normally."""
+    listing = _listing(funding_apr=10.0)
+    cost = funding_cost(listing, '4h', 'SELL', size=1.0, bar_closes=[100.0])
+    assert cost < 0  # a short receives, on a positive funding_apr
+
+
+def test_proxy_listing_does_not_validate_side_either():
+    """
+    Same reasoning as test_proxy_funding_cost_does_not_require_a_valid_interval:
+    costs_modelled is checked before `side` is ever inspected, so a proxy listing
+    returns 0.0 regardless of side — including a side the UnknownSide guard would
+    otherwise reject on a cost-modelled listing.
+    """
+    proxy = _listing(costs_modelled=False)
+    assert funding_cost(proxy, '4h', 'not-a-real-side', size=1.0, bar_closes=[100.0]) == 0.0
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

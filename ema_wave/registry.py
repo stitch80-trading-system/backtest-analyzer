@@ -45,8 +45,14 @@ class UnknownListing(Exception):
 
 
 def _csv_path() -> Path:
+    """
+    `.resolve()`s a TRADING_REGISTRY_CSV override the same way DEFAULT_CSV_PATH
+    already is (task-4-findings-r1.md M1) — a relative override must still produce
+    a resolved (absolute) path in the FileNotFoundError below, not the relative
+    string as typed, per brief §1.
+    """
     override = os.environ.get('TRADING_REGISTRY_CSV')
-    return Path(override) if override else DEFAULT_CSV_PATH
+    return Path(override).resolve() if override else DEFAULT_CSV_PATH
 
 
 def _load_rows():
@@ -112,6 +118,12 @@ def lookup(symbol: str, data_source: str) -> Listing:
 
     Any other case — an unrecognised data_source, or a venue symbol absent from
     the registry — raises UnknownListing. Never a default.
+
+    A (venue, wire_symbol) pair matching MORE than one row also raises
+    UnknownListing (task-4-findings-r1.md M2), rather than silently returning the
+    first match — today's seed file carries no duplicates, but a regenerated seed
+    or Phase 4's swap could introduce one, and a lookup that picked an arbitrary
+    row would be as wrong as one that picked the wrong venue outright.
     """
     if data_source == 'venue':
         if symbol.endswith('USDT'):
@@ -119,9 +131,16 @@ def lookup(symbol: str, data_source: str) -> Listing:
         else:
             venue, wire_symbol = 'hyperliquid', symbol
 
-        for row in _load_rows():
-            if row['venue'].lower() == venue and row['wire_symbol'] == wire_symbol:
-                return _row_to_listing(row)
+        matches = [row for row in _load_rows()
+                   if row['venue'].lower() == venue and row['wire_symbol'] == wire_symbol]
+
+        if len(matches) > 1:
+            raise UnknownListing(
+                f'{symbol!r} (data_source={data_source!r}) matched {len(matches)} registry rows '
+                f'for venue={venue!r} wire_symbol={wire_symbol!r}; expected exactly one'
+            )
+        if len(matches) == 1:
+            return _row_to_listing(matches[0])
 
         raise UnknownListing(f'{symbol!r} (data_source={data_source!r}) not found in registry')
 

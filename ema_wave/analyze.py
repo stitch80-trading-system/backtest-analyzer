@@ -106,6 +106,45 @@ def load_candles(filepath):
             })
     return candles
 
+def _resolve_data_paths(symbol, interval, base_dir):
+    """
+    Symbol-parameterized signals/candles input paths (task-4-findings-r1.md I1).
+
+    Before this fix, main() always loaded the generic signals_{interval}.csv /
+    candles_{interval}.csv (BTCUSDT's data) regardless of --symbol, so --symbol
+    ETHUSDT applied ETH's registry fees/funding to BTCUSDT's price series while
+    printing "BTCUSDT" throughout — silently wrong, not merely inflexible.
+
+    BTCUSDT keeps the legacy generic filenames (signals_{interval}.csv /
+    candles_{interval}.csv) so today's hand-exported files keep working unchanged.
+    Every other symbol uses the analyze_multi.py-style parameterized names
+    (signals_{symbol}_{interval}.csv / candles_{symbol}_{interval}.csv, matching
+    analyze_multi.py:78-79) so two different --symbol runs can never resolve to
+    the same input file.
+
+    Kept as a small pure function (no filesystem access, no printing) so a data
+    guard (G1/G2/G3, a later dispatch) can be inserted around load_signals/
+    load_candles without needing to touch path resolution at all.
+    """
+    if symbol == 'BTCUSDT':
+        return base_dir / f'signals_{interval}.csv', base_dir / f'candles_{interval}.csv'
+    return base_dir / f'signals_{symbol}_{interval}.csv', base_dir / f'candles_{symbol}_{interval}.csv'
+
+def _require_data_files(sig_path, candle_path, symbol, interval):
+    """
+    Hard-error when a derived data file is absent (task-4-findings-r1.md I1).
+
+    The previous check (`if not sig_path.exists() or not candle_path.exists():
+    print(...); continue`) silently skipped the interval and kept going — exactly
+    the pattern that lost four defects to silent skips in this phase's
+    predecessor (Phase 5). A missing file is a hard error here, not a shortened
+    run that still exits 0 and looks complete.
+    """
+    if not sig_path.exists():
+        raise FileNotFoundError(f'{symbol} {interval}: missing signals file {sig_path}')
+    if not candle_path.exists():
+        raise FileNotFoundError(f'{symbol} {interval}: missing candles file {candle_path}')
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # POSITION SIZING
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -539,8 +578,13 @@ def compute_stats(trades, label, costs_modelled):
     losing = [t for t in trades if t['pnl'] < 0]
     total_pnl = sum(t['pnl'] for t in trades)
     final_equity = trades[-1]['equity'] if trades else INITIAL_DEPOSIT
-    total_fees = sum(t.get('fee_cost', 0.0) for t in trades)
-    total_funding = sum(t.get('funding_cost', 0.0) for t in trades)
+    # Direct indexing, not .get(..., 0.0) (task-4-findings-r1.md I3): every engine
+    # sets both keys on every trade dict, so a record missing one is a bug, and a
+    # KeyError is the correct outcome — .get()'s silent 0.0 would print
+    # "CostsModelled True / TotalFees $0.00", reading as modelled-and-negligible
+    # when it is neither.
+    total_fees = sum(t['fee_cost'] for t in trades)
+    total_funding = sum(t['funding_cost'] for t in trades)
 
     win_rate = len(winning) / total * 100
     avg_pnl = total_pnl / total
@@ -611,6 +655,24 @@ def fmt(val):
         return '-'
     return f'{val:.2f}'
 
+def _results_filename(symbol, vname, interval):
+    """
+    Symbol-parameterized results filename (task-4-findings-r1.md I1): before this
+    fix every --symbol wrote to the same generic results_{vname}_{interval}.csv,
+    so a second symbol's run silently overwrote the first's. Applied uniformly
+    (including BTCUSDT) so no symbol is a special case here — these files are
+    always script-generated, never hand-exported, so there is no legacy name to
+    preserve the way there is for the input signals_*/candles_* files.
+    """
+    return f'results_{symbol}_{vname}_{interval}.csv'
+
+def _equity_filename(symbol, vname, interval, start_year=None):
+    """Symbol-parameterized equity-curve filename, same reasoning as
+    _results_filename. `start_year` mirrors the optional per-start-year curves
+    run_from_start_year produces."""
+    suffix = f'_from{start_year}' if start_year is not None else ''
+    return f'equity_{symbol}_{vname}_{interval}{suffix}.csv'
+
 def write_trades_csv(trades, filepath):
     with open(filepath, 'w', newline='') as f:
         w = csv.writer(f)
@@ -652,10 +714,40 @@ def run_from_start_year(variant_name, interval, signals, candles, candle_time_id
     return trades
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# LABELS
+# ═══════════════════════════════════════════════════════════════════════════════
+# Small pure formatters, factored out so the five places that used to hardcode
+# "BTCUSDT" regardless of --symbol (task-4-findings-r1.md I1: main()'s two banner
+# prints and the three chart titles below) share one source of truth, and so the
+# fix is testable without calling main() itself.
+
+def _symbol_banner(symbol):
+    """main()'s very first printed line."""
+    return f'{symbol} EMA Wave Backtest Analysis'
+
+def _symbol_interval_title(symbol, interval):
+    """
+    Shared '<symbol> <interval> — EMA Wave' prefix used by main()'s per-interval
+    banner and all three chart titles below — the four remaining places that
+    hardcoded "BTCUSDT" regardless of --symbol.
+    """
+    return f'{symbol} {interval} — EMA Wave'
+
+def _cost_table_header():
+    """
+    Header for the per-variant TotalFees$/NetFunding$ table (task-4-findings-r1.md
+    M4). "NetFunding$", not "TotalFunding$": total_funding nets longs' payments
+    against shorts' credits (confirmed live: $841.96 net on a 269-BUY/273-SELL
+    book against $36,750 of fees), so printing it as a total misrepresents it as
+    funding drag rather than what it is — a signed net.
+    """
+    return f'  {"Variant":<14} {"TotalFees$":>12} {"NetFunding$":>14} {"CostsModelled":>14}'
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # CHARTING
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def plot_equity_curves(all_results, interval, chart_dir):
+def plot_equity_curves(all_results, interval, chart_dir, symbol):
     fig, ax = plt.subplots(figsize=(16, 8))
     colors = ['#2196F3', '#FF5722', '#4CAF50', '#9C27B0', '#FF9800', '#00BCD4']
 
@@ -668,7 +760,7 @@ def plot_equity_curves(all_results, interval, chart_dir):
         ax.plot(times, equities, label=f"{vname}: {VARIANTS[vname]['label']}", color=color, linewidth=1.2)
 
     ax.axhline(y=INITIAL_DEPOSIT, color='gray', linestyle='--', alpha=0.5, linewidth=0.8)
-    ax.set_title(f'BTCUSDT {interval} — EMA Wave Equity Curves (All Variants)\n'
+    ax.set_title(f'{_symbol_interval_title(symbol, interval)} Equity Curves (All Variants)\n'
                  f'Deposit: ${INITIAL_DEPOSIT:,.0f}, Risk: {RISK_PCT*100:.0f}% per trade', fontsize=13)
     ax.set_xlabel('Date')
     ax.set_ylabel('Equity ($)')
@@ -676,13 +768,13 @@ def plot_equity_curves(all_results, interval, chart_dir):
     ax.legend(loc='upper left', fontsize=9)
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
-    path = os.path.join(chart_dir, f'equity_all_{interval}.png')
+    path = os.path.join(chart_dir, f'equity_all_{symbol}_{interval}.png')
     fig.savefig(path, dpi=150)
     plt.close(fig)
     print(f'  Chart saved: {path}')
 
 
-def plot_equity_start_points(trades_by_start, variant_name, interval, chart_dir):
+def plot_equity_start_points(trades_by_start, variant_name, interval, chart_dir, symbol):
     fig, ax = plt.subplots(figsize=(16, 8))
     cmap = plt.cm.viridis
     start_years = sorted(trades_by_start.keys())
@@ -698,7 +790,7 @@ def plot_equity_start_points(trades_by_start, variant_name, interval, chart_dir)
         ax.plot(times, equities, label=f'Start {sy}', color=color, linewidth=1.0)
 
     ax.axhline(y=INITIAL_DEPOSIT, color='gray', linestyle='--', alpha=0.5)
-    ax.set_title(f'BTCUSDT {interval} — EMA Wave {variant_name} ({VARIANTS[variant_name]["label"]})\n'
+    ax.set_title(f'{_symbol_interval_title(symbol, interval)} {variant_name} ({VARIANTS[variant_name]["label"]})\n'
                  f'Equity by Start Year | Deposit: ${INITIAL_DEPOSIT:,.0f}', fontsize=13)
     ax.set_xlabel('Date')
     ax.set_ylabel('Equity ($)')
@@ -706,13 +798,13 @@ def plot_equity_start_points(trades_by_start, variant_name, interval, chart_dir)
     ax.legend(loc='upper left', fontsize=8, ncol=2)
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
-    path = os.path.join(chart_dir, f'equity_starts_{variant_name}_{interval}.png')
+    path = os.path.join(chart_dir, f'equity_starts_{symbol}_{variant_name}_{interval}.png')
     fig.savefig(path, dpi=150)
     plt.close(fig)
     print(f'  Chart saved: {path}')
 
 
-def plot_signal_distribution(signals, interval, chart_dir):
+def plot_signal_distribution(signals, interval, chart_dir, symbol):
     """Plot signal type distribution."""
     types = {}
     for s in signals:
@@ -727,11 +819,11 @@ def plot_signal_distribution(signals, interval, chart_dir):
 
     ax.barh(labels, values, color=bar_colors)
     ax.set_xlabel('Count')
-    ax.set_title(f'BTCUSDT {interval} — EMA Wave Signal Distribution ({len(signals)} total)')
+    ax.set_title(f'{_symbol_interval_title(symbol, interval)} Signal Distribution ({len(signals)} total)')
     for i, v in enumerate(values):
         ax.text(v + 0.5, i, str(v), va='center', fontsize=10)
     fig.tight_layout()
-    path = os.path.join(chart_dir, f'signal_distribution_{interval}.png')
+    path = os.path.join(chart_dir, f'signal_distribution_{symbol}_{interval}.png')
     fig.savefig(path, dpi=150)
     plt.close(fig)
     print(f'  Chart saved: {path}')
@@ -745,17 +837,21 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--symbol', default='BTCUSDT',
-                        help="Symbol to resolve in the registry for cost modelling (default: BTCUSDT, "
-                             "matching the BTCUSDT signals_*/candles_* files this script always loads).")
+                        help="Symbol to resolve in the registry for cost modelling AND to select the "
+                             "input data files (default: BTCUSDT, which loads the legacy generic "
+                             "signals_{interval}.csv/candles_{interval}.csv; any other symbol loads "
+                             "signals_{symbol}_{interval}.csv/candles_{symbol}_{interval}.csv instead, "
+                             "matching analyze_multi.py's naming — see _resolve_data_paths).")
     parser.add_argument('--data-source', default='venue', dest='data_source', choices=['venue', 'proxy'],
                         help="registry.lookup data_source for --symbol (default: venue).")
     args = parser.parse_args()
+    symbol = args.symbol
 
     base_dir = Path(__file__).parent
     chart_dir = base_dir / 'charts'
     chart_dir.mkdir(exist_ok=True)
 
-    print(f'BTCUSDT EMA Wave Backtest Analysis')
+    print(_symbol_banner(symbol))
     print(f'  Initial deposit: ${INITIAL_DEPOSIT:,.0f}')
     print(f'  Risk per trade:  {RISK_PCT*100:.0f}% of equity')
     print(f'  Fallback SL for sizing (when SL absent): {FALLBACK_SL_PCT*100:.0f}%')
@@ -772,12 +868,10 @@ def main():
     print()
 
     for interval in ['4h', '1d']:
-        sig_path = base_dir / f'signals_{interval}.csv'
-        candle_path = base_dir / f'candles_{interval}.csv'
-
-        if not sig_path.exists() or not candle_path.exists():
-            print(f'  Skipping {interval}: missing data files')
-            continue
+        # Symbol-parameterized paths, hard error if absent (task-4-findings-r1.md
+        # I1) — see _resolve_data_paths / _require_data_files docstrings.
+        sig_path, candle_path = _resolve_data_paths(symbol, interval, base_dir)
+        _require_data_files(sig_path, candle_path, symbol, interval)
 
         signals = load_signals(sig_path)
         candles = load_candles(candle_path)
@@ -786,10 +880,10 @@ def main():
         # Resolved once per (symbol, interval) — EXECUTION_MODEL.md §3 / task-4-brief.md
         # §3. A symbol absent from the registry is a hard error (registry.UnknownListing),
         # never a default.
-        listing = registry.lookup(args.symbol, args.data_source)
+        listing = registry.lookup(symbol, args.data_source)
 
         print(f'\n{"#"*80}')
-        print(f'  BTCUSDT {interval} — EMA Wave Strategy')
+        print(f'  {_symbol_interval_title(symbol, interval)} Strategy')
         print(f'  Signals: {len(signals)} | Candles: {len(candles)}')
         print(f'  Data range: {candles[0]["time"].strftime("%Y-%m-%d")} to {candles[-1]["time"].strftime("%Y-%m-%d")}')
         print(f'{"#"*80}')
@@ -807,7 +901,7 @@ def main():
             print(f'    {t}: {cnt}')
 
         # Plot signal distribution
-        plot_signal_distribution(signals, interval, chart_dir)
+        plot_signal_distribution(signals, interval, chart_dir, symbol)
 
         all_results = {}
         all_stats = []
@@ -818,8 +912,8 @@ def main():
             all_results[vname] = trades
             skipped_by_variant[vname] = skipped_unusable_stop
 
-            write_trades_csv(trades, base_dir / f'results_{vname}_{interval}.csv')
-            write_equity_csv(trades, base_dir / f'equity_{vname}_{interval}.csv')
+            write_trades_csv(trades, base_dir / _results_filename(symbol, vname, interval))
+            write_equity_csv(trades, base_dir / _equity_filename(symbol, vname, interval))
 
             stats = compute_stats(trades, f'{vname} ({VARIANTS[vname]["label"]})', listing.costs_modelled)
             all_stats.append((vname, stats))
@@ -847,8 +941,9 @@ def main():
 
         # Costs (EXECUTION_MODEL.md §2). `pnl` above is already net of these — this
         # table exists so the fee/funding drag is separately visible, not to be
-        # subtracted again.
-        print(f'\n  {"Variant":<14} {"TotalFees$":>12} {"TotalFunding$":>14} {"CostsModelled":>14}')
+        # subtracted again. NetFunding$ is a SIGNED NET, not a total (task-4-
+        # findings-r1.md M4) — see _cost_table_header.
+        print(f'\n{_cost_table_header()}')
         print(f'  {"─"*58}')
         for vname, s in all_stats:
             if s is None:
@@ -856,7 +951,7 @@ def main():
             print(f'  {vname:<14} {s["total_fees"]:>12,.2f} {s["total_funding"]:>14,.2f} '
                   f'{str(s["costs_modelled"]):>14}')
         if not listing.costs_modelled:
-            print(f'\n  NOTE: {args.symbol} / data_source={args.data_source} does not model costs '
+            print(f'\n  NOTE: {symbol} / data_source={args.data_source} does not model costs '
                   f'(Tier B) — the P&L above is gross, NOT after-cost.')
 
         # Trades rejected for an unusable stop (EXECUTION_MODEL.md §1) — never
@@ -866,7 +961,7 @@ def main():
             print(f'  {vname}: skipped (unusable stop): {skipped_by_variant[vname]}')
 
         # Plot all variants
-        plot_equity_curves(all_results, interval, chart_dir)
+        plot_equity_curves(all_results, interval, chart_dir, symbol)
 
         # Equity curves by start year for each variant
         data_start = signals[0]['time'].year
@@ -879,10 +974,10 @@ def main():
                 trades = run_from_start_year(vname, interval, signals, candles, candle_time_idx, sy, listing)
                 if trades:
                     trades_by_start[sy] = trades
-                    write_equity_csv(trades, base_dir / f'equity_{vname}_{interval}_from{sy}.csv')
+                    write_equity_csv(trades, base_dir / _equity_filename(symbol, vname, interval, start_year=sy))
 
             if trades_by_start:
-                plot_equity_start_points(trades_by_start, vname, interval, chart_dir)
+                plot_equity_start_points(trades_by_start, vname, interval, chart_dir, symbol)
 
             # Print start-year summary table
             print(f'\n  {vname} — Start Year Analysis:')
