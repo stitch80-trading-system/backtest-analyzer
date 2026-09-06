@@ -270,6 +270,16 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
     (EXECUTION_MODEL.md §2, costs.py) — fees and funding are computed from them
     and subtracted from gross P&L; they never touch the fill price.
 
+    Each trade dict carries `exit_time` (task-5-6-findings-r2.md N3) — the bar
+    this position actually closed on (`c['time']` inside the loop, or
+    `candles[-1]['time']` on the EOD fallback) — the same field
+    run_multi_position's OpenPosition/portfolio.py's _PortfolioPosition already
+    carry. Without it, "same trade dicts the single-name engines produce"
+    (task-5-6-brief.md) was false in this one direction, and any shared
+    consumer keying off exit chronology (rather than entry order, which this
+    engine's own single-position-at-a-time invariant happens to make identical
+    to exit order here) had to special-case `t.get('exit_time', t['time'])`.
+
     Returns (trades, skipped_unusable_stop).
     """
     equity = INITIAL_DEPOSIT
@@ -307,6 +317,7 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
 
         current_sl = sl_price
         close_price = None
+        exit_time = None
         status = None
         max_favorable = 0.0
         # Closes of every bar the position is open, e+1..exit inclusive (the entry
@@ -328,6 +339,7 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
 
             if exit_event is not None:
                 close_price = exit_event.price
+                exit_time = c['time']
                 if exit_event.reason == 'gap':
                     status = 'Stopped at breakeven (gap)' if _is_breakeven(entry_price, current_sl) else 'Stopped out (gap)'
                 elif exit_event.reason == 'stop':
@@ -360,6 +372,7 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
         # End of data (no candles at all after the entry bar)
         if close_price is None:
             close_price = candles[-1]['close']
+            exit_time = candles[-1]['time']
             status = 'Open (EOD)'
 
         # Calculate P&L. Costs adjust P&L only, never the fill price
@@ -376,6 +389,7 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
 
         trades.append({
             'time': sig['time'],
+            'exit_time': exit_time,
             'side': side,
             'type': sig['signal_type'],
             'entry': entry_price,
@@ -778,6 +792,17 @@ def write_trades_csv(trades, filepath):
             ])
 
 def write_equity_csv(trades, filepath, start_year=None):
+    """
+    N2 (task-5-6-findings-r2.md): the per-trade row is keyed off `exit_time`
+    (needs N3 — every engine's trade dicts carry it now), never the entry
+    `time` — every engine already returns `trades` sorted by exit_time (C1/C2),
+    so this is the order equity actually evolved in, and only exit_time stays
+    monotonic against it once more than one position can be open at a time
+    (run_multi_position's V5-Multi/V6-MBE1R, once positions overlap). The seed
+    row keeps using trades[0]['time'] (that trade's own ENTRY, not its exit) —
+    still always <= trades[0]['exit_time'], itself the smallest exit_time in
+    the (sorted) list, so the seed alone can never break monotonicity.
+    """
     with open(filepath, 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(['Time', 'Equity'])
@@ -785,7 +810,7 @@ def write_equity_csv(trades, filepath, start_year=None):
         for t in trades:
             if start_year and t['time'].year < start_year:
                 continue
-            w.writerow([t['time'].strftime('%Y-%m-%d %H:%M'), f"{t['equity']:.2f}"])
+            w.writerow([t['exit_time'].strftime('%Y-%m-%d %H:%M'), f"{t['equity']:.2f}"])
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # EQUITY CURVES WITH DIFFERENT START POINTS
@@ -952,6 +977,43 @@ def _build_series_report_entry(symbol, interval, data_source, seg_candles, all_s
 # CHARTING
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _equity_curve_xy(trades):
+    """
+    (times, equities) arrays for one equity-curve line, seeded with
+    (trades[0]'s own entry `time`, INITIAL_DEPOSIT) then one point per trade
+    keyed off `exit_time` — NEVER the entry `time` (task-5-6-findings-r2.md N2:
+    `write_equity_csv`, plot_equity_curves and plot_equity_start_points all
+    used to plot `t['equity']` against `t['time']`, in list order — monotonic
+    only when entry order equals exit order, true for run_single_position but
+    false for run_multi_position's V5-Multi/V6-MBE1R once positions overlap).
+    Every engine returns `trades` already sorted by exit_time (C1/C2), so
+    walking it in list order and reading `exit_time` is what keeps this axis
+    monotonic; needs N3 (every engine's trade dicts now carry `exit_time`).
+
+    Pulled out of plot_equity_curves/plot_equity_start_points below — their
+    only PRODUCTION call site is main(), which the brief forbids running, and
+    while both functions are themselves plain top-level functions callable
+    directly in a test (see test_main_labels.py), asserting on this axis
+    construction previously meant either duplicating it in a test or paying for
+    a full matplotlib figure/file round trip just to check two small arrays.
+    Extracting it gives the axis-selection logic its own independently-
+    testable, pure, no-I/O form — same reasoning as _data_quality_block/
+    _segment_label/_segment_signal_counts/_build_series_report_entry above.
+
+    The seed keeps using trades[0]['time'] (that trade's own entry, not the
+    list's exit-time order) rather than also switching to exit_time: it is
+    always <= trades[0]['exit_time'], itself the smallest exit_time in the
+    (sorted) `trades`, so the seed alone can never break monotonicity — see
+    write_equity_csv's docstring for the same reasoning applied to its own
+    seed row.
+    """
+    if not trades:
+        return [], []
+    times = [trades[0]['time']] + [t['exit_time'] for t in trades]
+    equities = [INITIAL_DEPOSIT] + [t['equity'] for t in trades]
+    return times, equities
+
+
 def plot_equity_curves(all_results, interval, chart_dir, symbol):
     fig, ax = plt.subplots(figsize=(16, 8))
     colors = ['#2196F3', '#FF5722', '#4CAF50', '#9C27B0', '#FF9800', '#00BCD4']
@@ -959,8 +1021,7 @@ def plot_equity_curves(all_results, interval, chart_dir, symbol):
     for i, (vname, trades) in enumerate(all_results.items()):
         if not trades:
             continue
-        times = [trades[0]['time']] + [t['time'] for t in trades]
-        equities = [INITIAL_DEPOSIT] + [t['equity'] for t in trades]
+        times, equities = _equity_curve_xy(trades)
         color = colors[i % len(colors)]
         ax.plot(times, equities, label=f"{vname}: {VARIANTS[vname]['label']}", color=color, linewidth=1.2)
 
@@ -989,8 +1050,7 @@ def plot_equity_start_points(trades_by_start, variant_name, interval, chart_dir,
         trades = trades_by_start[sy]
         if not trades:
             continue
-        times = [trades[0]['time']] + [t['time'] for t in trades]
-        equities = [INITIAL_DEPOSIT] + [t['equity'] for t in trades]
+        times, equities = _equity_curve_xy(trades)
         color = cmap(i / max(n - 1, 1))
         ax.plot(times, equities, label=f'Start {sy}', color=color, linewidth=1.0)
 

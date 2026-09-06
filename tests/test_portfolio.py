@@ -470,6 +470,24 @@ def test_equity_curve_sort_corrects_a_tail_close_that_lands_before_a_later_main_
     repro shape ("equity_curve times: [5, 1]"). Without the final sort,
     curve[-1] would be the tail's stale t=5 entry, not BBB's genuinely-latest
     t=9 close.
+
+    N1 (task-5-6-findings-r2.md): a **non-zero fee_bps** on both listings is
+    what makes this fixture also catch the round-2 regression — sorting
+    `trades` by exit_time reorders the PAIRS but, on its own, does nothing to
+    the `equity`/`pnl_pct` baked into each dict at APPEND time. With the
+    original zero-fee listing, AAA's tail close has gross_pnl=0 (its own entry
+    bar IS its exit bar) AND fee=0, so its pnl is exactly 0.0 — inserting a
+    literal zero into a cumulative sum at the wrong position doesn't change
+    any observable total, so that fixture could never have caught this. With
+    fee_bps=5, AAA's tail close costs a real, non-zero fee (net pnl -5.00)
+    even though its gross P&L is still 0 — hand-computed below, matching
+    task-5-6-findings-r2.md's own repro numbers exactly:
+      AAA: pos_size=(100_000*0.01)/10=100; gross=0; fee=(5/2/10_000)*(100+100)*100=5.00
+           -> pnl=-5.00, exit_time=5 (tail)
+      BBB: pos_size=(100_000*0.01)/5=200; gross=(51-50)*200=200; fee=(5/2/10_000)*(50+51)*200=5.05
+           -> pnl=194.95, exit_time=9 (main loop)
+      Honest (exit-ordered) cumulative equity: 100_000 -5.00 = 99_995.00 (AAA),
+      99_995.00 +194.95 = 100_189.95 (BBB, the true final_equity).
     """
     signals_a = [signal(5, 'BUY', close=100, sl=90)]
     candles_a = [bar(5, o=100, h=101, l=99, c=100)]              # single bar -> tail-only close
@@ -479,13 +497,31 @@ def test_equity_curve_sort_corrects_a_tail_close_that_lands_before_a_later_main_
         bar(9, o=50, h=52, l=48, c=51),                          # BBB's last bar -> ordinary EOD close at t=9
     ]
     series_inputs = [
-        SeriesInput('AAA', '4h', _listing('AAA', 'c1'), signals_a, candles_a),
-        SeriesInput('BBB', '4h', _listing('BBB', 'c2'), signals_b, candles_b),
+        SeriesInput('AAA', '4h', _listing('AAA', 'c1', fee_bps=5.0), signals_a, candles_a),
+        SeriesInput('BBB', '4h', _listing('BBB', 'c2', fee_bps=5.0), signals_b, candles_b),
     ]
 
     result = run_portfolio(series_inputs, VARIANTS['V1-SL'])
     curve = result['equity_curve']
+    metrics = result['metrics']
 
     times = [e['time'] for e in curve]
     assert times == sorted(times)
     assert curve[-1]['time'] == 9  # BBB's genuinely-latest close, not AAA's stale tail entry
+
+    trade_a = next(t for t in result['trades'] if t['symbol'] == 'AAA')
+    trade_b = next(t for t in result['trades'] if t['symbol'] == 'BBB')
+    assert trade_a['pnl'] == pytest.approx(-5.0)
+    assert trade_b['pnl'] == pytest.approx(194.95)
+
+    # N1: each trade's `equity` re-derived in EXIT-TIME order, not baked from
+    # the local `equity` variable's SIMULATION-order value (which, for AAA,
+    # would wrongly already include BBB's +194.95 — see the finding's repro).
+    assert trade_a['equity'] == pytest.approx(99_995.0)
+    assert trade_b['equity'] == pytest.approx(100_189.95)
+
+    # equity_curve rebuilt from the same re-derivation, not merely re-sorted.
+    assert curve[-1]['equity'] == pytest.approx(metrics['final_equity'])
+    assert metrics['final_equity'] == pytest.approx(
+        INITIAL_DEPOSIT + sum(t['pnl'] for t in result['trades']))
+    assert metrics['final_equity'] == pytest.approx(100_189.95)

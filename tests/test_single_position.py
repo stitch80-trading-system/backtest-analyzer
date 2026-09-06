@@ -210,3 +210,82 @@ def test_pnl_is_net_of_fees_and_funding_and_equity_compounds_off_net():
     assert trade['pnl'] == pytest.approx(378.6593607305936)
     # Equity compounds off net, not gross (there is exactly one trade here).
     assert trade['equity'] == pytest.approx(INITIAL_DEPOSIT + trade['pnl'])
+
+
+def test_exit_time_matches_the_stop_out_bar_not_the_entry_time():
+    """
+    N3 (task-5-6-findings-r2.md): run_single_position's trade dicts now carry
+    `exit_time` — the same field run_multi_position's OpenPosition and
+    portfolio.py's _PortfolioPosition already carry (C2/I5, task-5-6-
+    findings-r1.md) — so "same trade dicts the single-name engines produce"
+    (task-5-6-brief.md) holds in both directions, and a shared consumer no
+    longer needs to fall back to `t.get('exit_time', t['time'])`. Entry is at
+    t=0; the position survives two quiet bars and stops out on the THIRD held
+    bar (t=3) — exit_time must be that bar's own time, not the entry time.
+    """
+    signals = [signal(0, 'BUY', close=100, sl=90)]
+    candles = [
+        bar(0, o=100, h=101, l=99, c=100),   # entry bar
+        bar(1, o=100, h=102, l=98, c=101),   # quiet
+        bar(2, o=101, h=103, l=99, c=102),   # quiet
+        bar(3, o=101, h=103, l=80, c=95),    # low(80) pierces sl=90 -> stops out HERE
+    ]
+    candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
+
+    trades, skipped = run_single_position(signals, candles, candle_time_idx, use_sl=True, be_at_r=None,
+                                           listing=NO_COST_LISTING, interval='4h')
+
+    trade = trades[0]
+    assert skipped == 0
+    assert 'Stopped' in trade['status']
+    assert trade['time'] == 0        # entry
+    assert trade['exit_time'] == 3   # the bar that actually closed it, not the entry time
+
+
+def test_exit_time_matches_the_reversal_signal_bar_not_the_entry_time():
+    """N3: same field, via the signal-exit path rather than the stop-exit path."""
+    signals = [
+        signal(0, 'BUY', close=100, sl=90),
+        signal(2, 'SELL', close=110, sl=120),  # reversal fires at t=2 (own sl usable, must not be skipped)
+    ]
+    candles = [
+        bar(0, o=100, h=101, l=99, c=100),   # entry bar
+        bar(1, o=100, h=102, l=98, c=101),   # quiet, next_sig_time=2 not yet reached
+        bar(2, o=105, h=112, l=104, c=110),  # reversal signal bar -> closes the BUY HERE
+    ]
+    candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
+
+    trades, skipped = run_single_position(signals, candles, candle_time_idx, use_sl=True, be_at_r=None,
+                                           listing=NO_COST_LISTING, interval='4h')
+
+    trade = next(t for t in trades if t['side'] == 'BUY')
+    assert skipped == 0
+    assert trade['status'] == 'Closed by opposite signal'
+    assert trade['time'] == 0        # entry
+    assert trade['exit_time'] == 2   # the reversal bar, not the entry time
+
+
+def test_exit_time_matches_the_eod_fallback_bar_not_the_entry_time():
+    """
+    N3: the EOD fallback (close_price stays None through the whole loop, no
+    exit_event ever fires) uses candles[-1]['time'] specifically — the last
+    candle handed in, not merely "whatever bar the loop last visited" (the two
+    happen to coincide here, but the fallback reads candles[-1] directly).
+    """
+    signals = [signal(0, 'BUY', close=100, sl=90)]
+    candles = [
+        bar(0, o=100, h=101, l=85, c=100),  # entry bar: low(85) would pierce sl=90 if checked
+        bar(1, o=100, h=102, l=98, c=101),  # bar e+1: stop live, nothing fires
+        bar(2, o=101, h=103, l=99, c=102),  # last bar -> EOD, nothing fires
+    ]
+    candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
+
+    trades, skipped = run_single_position(signals, candles, candle_time_idx, use_sl=True, be_at_r=None,
+                                           listing=NO_COST_LISTING, interval='4h')
+
+    trade = trades[0]
+    assert skipped == 0
+    assert trade['status'] == 'Open (EOD)'
+    assert trade['time'] == 0                          # entry
+    assert trade['exit_time'] == candles[-1]['time']    # == 2
+    assert trade['exit_time'] == 2

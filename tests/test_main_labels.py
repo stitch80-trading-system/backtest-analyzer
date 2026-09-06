@@ -11,8 +11,10 @@ main() must not be invoked; every helper below is callable (and, for the
 plot_* functions, fully runnable against a tmp_path chart_dir) without it.
 """
 
+import csv
 from datetime import datetime, timedelta
 
+import matplotlib.pyplot as plt
 import pytest
 
 from conftest import bar, signal
@@ -22,6 +24,7 @@ from analyze import (
     _build_series_report_entry,
     _cost_table_header,
     _data_quality_block,
+    _equity_curve_xy,
     _equity_filename,
     _load_and_guard_candles,
     _require_data_files,
@@ -35,13 +38,19 @@ from analyze import (
     plot_equity_curves,
     plot_equity_start_points,
     plot_signal_distribution,
+    write_equity_csv,
 )
 from dataguards import NonPositivePrice, RepairReport, Segment, segment_series
 
 
-def _point(time, equity):
-    """Minimal trade-shaped dict carrying only what the chart functions read."""
-    return {'time': time, 'equity': equity}
+def _point(time, equity, exit_time=None):
+    """
+    Minimal trade-shaped dict carrying only what the chart functions read.
+    `exit_time` defaults to `time` (entry order == exit order) so existing
+    callers that don't care about the entry/exit distinction are unaffected;
+    pass it explicitly to build the overlapping-position shape N2 is about.
+    """
+    return {'time': time, 'exit_time': exit_time if exit_time is not None else time, 'equity': equity}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -213,6 +222,139 @@ def test_plot_functions_two_symbols_write_different_files(tmp_path):
 
     assert (tmp_path / 'signal_distribution_BTCUSDT_4h.png').exists()
     assert (tmp_path / 'signal_distribution_ETHUSDT_4h.png').exists()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# _equity_curve_xy / write_equity_csv / plot_* key off exit_time, never the
+# entry `time` (task-5-6-findings-r2.md N2 — needs N3, run_single_position's
+# trade dicts now carrying exit_time too)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_equity_curve_xy_empty_trades_returns_empty_arrays():
+    assert _equity_curve_xy([]) == ([], [])
+
+
+def test_equity_curve_xy_keys_points_off_exit_time_not_entry_time():
+    """
+    Reproduces the exact defect on the C2 overlapping-position shape
+    (test_multi_position.py's test_compute_stats_reads_honest_exit_chronology_
+    not_entry_chronology): B enters SECOND (t=2) but exits FIRST (t=3); A
+    enters FIRST (t=0) but exits LAST (t=4). `trades` arrives already
+    exit-time-sorted (every engine sorts before returning, C1/C2), so B
+    precedes A in the list. Keying off entry `time` produces [2, 2, 0] — the
+    exact non-monotonic array task-5-6-findings-r2.md's own repro shows
+    ("plot x (entry times): [2, 2, 0] monotonic: False"); this fix produces
+    [2, 3, 4], monotonic throughout.
+    """
+    trades = [
+        _point(time=2, equity=99_000.0, exit_time=3),   # B: enters t=2, exits FIRST at t=3
+        _point(time=0, equity=101_000.0, exit_time=4),  # A: enters t=0, exits LAST at t=4
+    ]
+
+    times, equities = _equity_curve_xy(trades)
+
+    assert times == [2, 3, 4]
+    assert times == sorted(times)
+    assert equities == [INITIAL_DEPOSIT, 99_000.0, 101_000.0]
+
+
+def test_equity_curve_xy_seed_uses_first_trades_own_entry_time_not_exit_time():
+    """
+    The seed point deliberately keeps trades[0]['time'] (that trade's own
+    ENTRY, not the list's exit-time order) — the helper's own docstring
+    explains why this can never break monotonicity: entry <= that SAME
+    trade's own exit_time, which is itself the smallest exit_time in the
+    (sorted) list. Pinned here as a deliberate choice, not an oversight to
+    "fix" later.
+    """
+    trades = [_point(time=5, equity=99_000.0, exit_time=9)]
+
+    times, _ = _equity_curve_xy(trades)
+
+    assert times == [5, 9]  # seed = entry time 5, then the trade's own point at exit_time 9
+
+
+def test_write_equity_csv_keys_time_column_off_exit_time_not_entry_time(tmp_path):
+    """
+    Same defect, same fix, for the CSV writer — reuses the C2 shape from the
+    _equity_curve_xy tests above with real datetime `time`/`exit_time` values
+    (write_equity_csv calls .strftime() on them, unlike the plain-int fixtures
+    ordering tests elsewhere use). B enters SECOND but exits FIRST; A enters
+    FIRST but exits LAST; `trades` arrives already exit-time-sorted. Each
+    row's Time column must be that trade's OWN exit_time, not its entry time
+    — which would read t1 (between the seed row's t1 and A's own t0),
+    breaking the column's monotonicity exactly as the finding's repro shows.
+    """
+    t0, t1, t2, t3 = (datetime(2024, 1, 1), datetime(2024, 1, 2),
+                      datetime(2024, 1, 3), datetime(2024, 1, 4))
+    trade_b = {'time': t1, 'exit_time': t2, 'equity': 99_000.0}    # enters t1, exits FIRST at t2
+    trade_a = {'time': t0, 'exit_time': t3, 'equity': 101_000.0}   # enters t0, exits LAST at t3
+    trades = [trade_b, trade_a]                                   # already exit-time-sorted
+
+    path = tmp_path / 'equity.csv'
+    write_equity_csv(trades, path)
+
+    with open(path, newline='') as f:
+        rows = list(csv.reader(f))
+
+    assert rows[0] == ['Time', 'Equity']
+    assert rows[1] == [t1.strftime('%Y-%m-%d %H:%M'), f'{INITIAL_DEPOSIT:.2f}']  # seed: trades[0]'s own entry
+    assert rows[2] == [t2.strftime('%Y-%m-%d %H:%M'), '99000.00']                # B keyed off ITS exit_time
+    assert rows[3] == [t3.strftime('%Y-%m-%d %H:%M'), '101000.00']               # A keyed off ITS exit_time
+    times = [t1, t2, t3]
+    assert times == sorted(times)
+
+
+def _capture_plotted_x(monkeypatch):
+    """
+    Wraps the REAL plt.subplots (matplotlib's own public entry point, not an
+    internal) so the x-data passed to every ax.plot() call made inside the
+    wrapped function is captured — proves what a plot function ACTUALLY
+    plotted, not merely what a helper function would return if called
+    directly. Returns the list captured calls append to; matplotlib still
+    runs for real underneath (figures are still built and saved), so this
+    only observes, it never stubs out the plotting.
+    """
+    captured = []
+    real_subplots = plt.subplots
+
+    def spying_subplots(*args, **kwargs):
+        fig, ax = real_subplots(*args, **kwargs)
+        real_plot = ax.plot
+
+        def spying_plot(*a, **kw):
+            captured.append(a[0])  # positional arg 0 of ax.plot(x, y, ...) is the x-data
+            return real_plot(*a, **kw)
+
+        ax.plot = spying_plot
+        return fig, ax
+
+    monkeypatch.setattr(plt, 'subplots', spying_subplots)
+    return captured
+
+
+def test_plot_equity_curves_plots_exit_time_not_entry_time(tmp_path, monkeypatch):
+    """
+    N2 end-to-end: proves the data actually handed to ax.plot() — not just
+    the extracted _equity_curve_xy helper in isolation — uses exit_time. Same
+    overlapping-position shape as the _equity_curve_xy tests above.
+    """
+    captured = _capture_plotted_x(monkeypatch)
+    trades = [_point(2, 99_000.0, exit_time=3), _point(0, 101_000.0, exit_time=4)]
+
+    plot_equity_curves({'V1-SL': trades}, '4h', tmp_path, 'ETHUSDT')
+
+    assert captured == [[2, 3, 4]]
+
+
+def test_plot_equity_start_points_plots_exit_time_not_entry_time(tmp_path, monkeypatch):
+    """N2 end-to-end, same shape, for plot_equity_start_points."""
+    captured = _capture_plotted_x(monkeypatch)
+    trades_by_start = {2020: [_point(2, 99_000.0, exit_time=3), _point(0, 101_000.0, exit_time=4)]}
+
+    plot_equity_start_points(trades_by_start, 'V1-SL', '4h', tmp_path, 'ETHUSDT')
+
+    assert captured == [[2, 3, 4]]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

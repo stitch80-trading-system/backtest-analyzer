@@ -274,11 +274,13 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
          — it is also a Phase 7 sweep dimension.
 
     Returns a dict: caps, trades (+'symbol'/'exit_time' per trade, sorted by
-    exit_time — task-5-6-findings-r1.md C1/I5), rejected_signals ({time, symbol,
-    side, reason}), equity_curve ({time, equity} at every equity change, seeded
-    with {t0, INITIAL_DEPOSIT} and sorted by time — I4), metrics (compute_stats
-    over the exit-ordered trade list — see the C1 fix note below), and
-    skipped_unusable_stop (int).
+    exit_time with `equity`/`pnl_pct` RE-DERIVED in that order — task-5-6-
+    findings-r1.md C1/I5, task-5-6-findings-r2.md N1), rejected_signals
+    ({time, symbol, side, reason}), equity_curve ({time, equity} at every
+    equity change, seeded with {t0, INITIAL_DEPOSIT}, then one point per trade
+    built from that same re-derivation — I4/N1), metrics (compute_stats over
+    the exit-ordered, re-derived trade list — see the C1/N1 fix notes below),
+    and skipped_unusable_stop (int).
 
     C1 fix (task-5-6-findings-r1.md): trades are APPENDED in exit order (that is
     what equity actually compounds along), but the "close remaining" tail can
@@ -291,6 +293,15 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
     Sorting by entry time here — as this function used to — corrupts final_equity
     (trades[-1]['equity'] stops being the last trade to actually CLOSE) and every
     drawdown figure compute_stats derives from walking the list in order.
+
+    N1 fix (task-5-6-findings-r2.md): C1's sort reorders the PAIRS but, on its
+    own, does nothing to the `equity`/`pnl_pct` values already baked into each
+    dict at APPEND time — those came from the local `equity` variable in the
+    simulation's own processing order, which is exactly what the tail scenario
+    above makes disagree with exit_time order. Both fields are re-derived from
+    INITIAL_DEPOSIT by walking the sorted list (a cumulative sum over `pnl`),
+    and equity_curve is rebuilt from that same walk — see the code comment at
+    the sort site for the full reasoning.
     """
     for si in series_inputs:
         if si.listing.cluster_id is None or not si.listing.costs_modelled:
@@ -339,10 +350,13 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
     rejected_signals = []
     # Seeded with {t0, INITIAL_DEPOSIT} so this is a CURVE (a value at every point
     # in time) rather than a delta list that starts wherever the first trade
-    # happens to close (task-5-6-findings-r1.md I4) — sorted by time before
-    # returning, below, since the "close remaining" tail can append an entry
-    # whose time precedes ones the main loop already appended (same reasoning as
-    # the C1 fix on `trades`, above).
+    # happens to close (task-5-6-findings-r1.md I4). The rest of this list is
+    # appended after the final exit_time sort below, from the SAME cumulative
+    # re-derivation that fixes each trade's own `equity` (task-5-6-findings-r2.md
+    # N1) — not built incrementally during the loop below, since the "close
+    # remaining" tail can close a position whose exit_time precedes one the main
+    # loop already closed, and this seed is the only entry that needs to exist
+    # before that re-derivation runs.
     equity_curve = [{'time': all_times[0], 'equity': equity}] if all_times else []
     skipped_unusable_stop = 0
 
@@ -370,8 +384,15 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
                 pos.close(event.price, exit_time=t)
                 pos.status = _close_status(event.reason, pos, sig_here['signal'] if sig_here else None)
                 equity += pos.realized_pnl
+                # `to_trade_dict(equity)` bakes today's local `equity` in — this
+                # is the correct value for the LOCAL variable's own purpose
+                # (sizing the next admission off the equity truly available at
+                # this point in the simulation's real processing order), but
+                # NOT necessarily the value that will end up in the returned
+                # trade dict — see the N1 re-derivation after the final sort,
+                # below, for why (a later "close remaining" tail close can have
+                # an EARLIER exit_time than trades the main loop already closed).
                 trades.append(pos.to_trade_dict(equity))
-                equity_curve.append({'time': t, 'equity': equity})
 
                 del open_by_symbol[symbol]
                 open_count -= 1
@@ -447,8 +468,13 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
         pos.close(last_candle['close'], exit_time=last_candle['time'])
         pos.status = 'Open (EOD)'
         equity += pos.realized_pnl
+        # Same caveat as step 1's close branch above — this bakes the LOCAL
+        # `equity` variable's value, which by now reflects EVERY position the
+        # main loop already closed at any later timestamp too (the tail only
+        # runs after that whole loop has finished), even though this
+        # position's own exit_time can be earlier than theirs. See the N1
+        # re-derivation after the final sort, below.
         trades.append(pos.to_trade_dict(equity))
-        equity_curve.append({'time': last_candle['time'], 'equity': equity})
 
         del open_by_symbol[symbol]
         open_count -= 1
@@ -461,7 +487,39 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
     # a fresh, correctly-ordered list handed to compute_stats below, not a
     # reliance on in-place mutation happening to have run first.
     trades = sorted(trades, key=lambda tr: tr['exit_time'])
-    equity_curve = sorted(equity_curve, key=lambda e: e['time'])
+
+    # N1 (task-5-6-findings-r2.md): the sort above reorders the PAIRS but does
+    # nothing to the `equity`/`pnl_pct` values already baked into each dict at
+    # APPEND time from the local `equity` variable above. That variable advances
+    # in the SIMULATION's own processing order — every timestamp's step 1, then
+    # the "close remaining" tail exactly once, at the very end — which disagrees
+    # with exit_time order precisely when the tail fires: a tail position has no
+    # bar left in ITS OWN series to be resolved against, so it stays open (and
+    # keeps occupying its cap slot) for the rest of the whole multi-series
+    # timeline and is only closed after the ENTIRE main loop above has already
+    # run — so its baked `equity` already double-counts every trade a LATER
+    # timestamp closed in the main loop, even though its own exit_time can
+    # precede theirs. Left alone, this is the I4 failure mode relocated from the
+    # list's order onto the values living inside it, not eliminated by the sort.
+    #
+    # Fix: re-derive `equity`/`pnl_pct` from INITIAL_DEPOSIT by walking the
+    # now-correctly-sorted list — a plain cumulative sum over each trade's own
+    # `pnl` (never touch pos_size/gross_pnl/fee_cost/funding_cost, which are
+    # honest at append time regardless of order) — then rebuild `equity_curve`
+    # from that SAME derivation, appended onto the {t0, INITIAL_DEPOSIT} seed
+    # above, rather than re-sorting equity_curve's own stale baked values (the
+    # identical disease one level up). Every exit_time is itself one of
+    # `all_times` (either step 1's own `t` or a tail's `last_candle['time']`),
+    # so it is always >= all_times[0] — the seed's own time — which means this
+    # loop needs no separate final sort to stay chronological: it is built in
+    # exactly the order `trades` is now in.
+    eq = INITIAL_DEPOSIT
+    for tr in trades:
+        pre_close_equity = eq
+        eq += tr['pnl']
+        tr['equity'] = eq
+        tr['pnl_pct'] = (tr['pnl'] / pre_close_equity) * 100 if pre_close_equity > 0 else 0
+        equity_curve.append({'time': tr['exit_time'], 'equity': eq})
 
     label = f"Portfolio ({variant_cfg.get('label', 'custom variant')})"
     return {
