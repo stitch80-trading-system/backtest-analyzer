@@ -36,6 +36,8 @@ import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 
 from execution import MIN_STOP_FRAC, is_usable_stop, resolve_bar_exit
+from costs import fee_cost, funding_cost
+import registry
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # CONFIGURATION
@@ -147,12 +149,16 @@ def _is_breakeven(entry, stop):
 # SINGLE-POSITION ENGINE
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
+def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, listing, interval):
     """
     Single-position mode for EMA Wave trend-following.
     - Opens position on signal
     - Closes on SL hit or next opposite signal
     - Optionally moves SL to breakeven after N×R profit
+
+    `listing` (registry.Listing) and `interval` drive the cost model
+    (EXECUTION_MODEL.md §2, costs.py) — fees and funding are computed from them
+    and subtracted from gross P&L; they never touch the fill price.
 
     Returns (trades, skipped_unusable_stop).
     """
@@ -193,6 +199,10 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
         close_price = None
         status = None
         max_favorable = 0.0
+        # Closes of every bar the position is open, e+1..exit inclusive (the entry
+        # bar itself is never in this list — it accrues no funding, since the
+        # position opens at ITS close). Fed to costs.funding_cost at exit.
+        held_closes = []
 
         # The entry bar is never stop-checked: entry is at this signal bar's close,
         # so nothing after that close is tradeable on it. The stop first becomes
@@ -202,6 +212,7 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
             c = candles[ci]
             is_last_bar = (ci == len(candles) - 1)
             signal_on_bar = next_sig_time is not None and c['time'] >= next_sig_time
+            held_closes.append(c['close'])
 
             exit_event = resolve_bar_exit(c, side, current_sl, signal_on_bar, is_last_bar)
 
@@ -241,11 +252,17 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
             close_price = candles[-1]['close']
             status = 'Open (EOD)'
 
-        # Calculate P&L
+        # Calculate P&L. Costs adjust P&L only, never the fill price
+        # (EXECUTION_MODEL.md §2) — close_price above stays the honest market
+        # fill; fee/funding are computed and subtracted here to get the NET
+        # number, which is what equity compounds off and what `pnl` reports.
         pnl_per_unit = (close_price - entry_price) if side == 'BUY' else (entry_price - close_price)
-        realized_pnl = pnl_per_unit * pos_size
-        equity += realized_pnl
-        pnl_pct = (realized_pnl / (equity - realized_pnl)) * 100 if (equity - realized_pnl) > 0 else 0
+        gross_pnl = pnl_per_unit * pos_size
+        fee = fee_cost(listing, entry_price, close_price, pos_size)
+        funding = funding_cost(listing, interval, side, pos_size, held_closes)
+        net_pnl = gross_pnl - fee - funding
+        equity += net_pnl
+        pnl_pct = (net_pnl / (equity - net_pnl)) * 100 if (equity - net_pnl) > 0 else 0
 
         trades.append({
             'time': sig['time'],
@@ -255,7 +272,10 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
             'sl': sl_price if use_sl else None,
             'close_price': close_price,
             'pos_size': pos_size,
-            'pnl': realized_pnl,
+            'gross_pnl': gross_pnl,
+            'fee_cost': fee,
+            'funding_cost': funding,
+            'pnl': net_pnl,
             'pnl_pct': pnl_pct,
             'equity': equity,
             'status': status,
@@ -268,7 +288,7 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class OpenPosition:
-    def __init__(self, sig_time, side, sig_type, entry, sl, pos_size, be_threshold):
+    def __init__(self, sig_time, side, sig_type, entry, sl, pos_size, be_threshold, listing, interval):
         self.sig_time = sig_time
         self.side = side
         self.sig_type = sig_type
@@ -277,8 +297,17 @@ class OpenPosition:
         self.current_sl = sl
         self.pos_size = pos_size
         self.be_threshold = be_threshold
+        self.listing = listing
+        self.interval = interval
         self.max_favorable = 0.0
-        self.realized_pnl = 0.0
+        # Closes of every bar this position is open, e+1..exit inclusive — see the
+        # matching comment in run_single_position. Accumulated across resolve()
+        # calls and consumed once, in _close(), when the position finally exits.
+        self.held_closes = []
+        self.gross_pnl = 0.0
+        self.fee_cost = 0.0
+        self.funding_cost = 0.0
+        self.realized_pnl = 0.0  # NET pnl once closed — see _close()
         self.close_price = None
         self.status = None
         self.closed = False
@@ -286,8 +315,23 @@ class OpenPosition:
     def is_closed(self):
         return self.closed
 
-    def _pnl(self, price):
+    def _pnl_per_unit(self, price):
         return (price - self.entry) if self.side == 'BUY' else (self.entry - price)
+
+    def _close(self, price):
+        """
+        Finalize the position at `price`: fill price stays the honest market
+        price (EXECUTION_MODEL.md §2), and gross P&L / fee / funding are computed
+        from it and from `held_closes`. `self.realized_pnl` — what every caller
+        adds to equity and reports as the trade's `pnl` — is set to the NET
+        (after-cost) number, never gross.
+        """
+        self.close_price = price
+        self.gross_pnl = self._pnl_per_unit(price) * self.pos_size
+        self.fee_cost = fee_cost(self.listing, self.entry, price, self.pos_size)
+        self.funding_cost = funding_cost(self.listing, self.interval, self.side, self.pos_size, self.held_closes)
+        self.realized_pnl = self.gross_pnl - self.fee_cost - self.funding_cost
+        self.closed = True
 
     def resolve(self, bar, signal_on_bar, is_last_bar):
         """
@@ -297,19 +341,24 @@ class OpenPosition:
         never closes an existing position on a same-direction signal, so that case is
         handled by the caller before this is invoked with signal_on_bar=True.
 
+        Only ever called on bars after this position's own entry bar (the caller
+        skips the entry bar itself), so every call here is a bar this position was
+        genuinely held for — its close is recorded into held_closes regardless of
+        whether this bar turns out to be the exit.
+
         Returns the ExitEvent if the position closed on this bar (and records the
         close/pnl/status as a side effect), else None.
         """
         if self.is_closed():
             return None
 
+        self.held_closes.append(bar['close'])
+
         event = resolve_bar_exit(bar, self.side, self.current_sl, signal_on_bar, is_last_bar)
         if event is None:
             return None
 
-        self.close_price = event.price
-        self.realized_pnl = self._pnl(event.price) * self.pos_size
-        self.closed = True
+        self._close(event.price)
 
         if event.reason == 'gap':
             self.status = 'Stopped at breakeven (gap)' if _is_breakeven(self.entry, self.current_sl) else 'Stopped out (gap)'
@@ -337,11 +386,14 @@ class OpenPosition:
                 self.current_sl = self.entry
 
     def close_at(self, price, reason):
+        """
+        Used only when this position's entry bar was itself the last bar of the
+        series (see the "Close remaining" tail in run_multi_position) — there is
+        no bar e+1, so held_closes stays empty and funding_cost is correctly 0.0.
+        """
         if self.is_closed():
             return
-        self.close_price = price
-        self.realized_pnl = self._pnl(price) * self.pos_size
-        self.closed = True
+        self._close(price)
         self.status = reason
 
     def to_dict(self, equity):
@@ -354,6 +406,9 @@ class OpenPosition:
             'sl': self.sl,
             'close_price': self.close_price,
             'pos_size': self.pos_size,
+            'gross_pnl': self.gross_pnl,
+            'fee_cost': self.fee_cost,
+            'funding_cost': self.funding_cost,
             'pnl': self.realized_pnl,
             'pnl_pct': pnl_pct,
             'equity': equity,
@@ -361,8 +416,11 @@ class OpenPosition:
         }
 
 
-def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r):
+def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r, listing, interval):
     """
+    `listing` (registry.Listing) and `interval` drive the cost model
+    (EXECUTION_MODEL.md §2, costs.py) for every OpenPosition this engine opens.
+
     Returns (trades, skipped_unusable_stop).
     """
     equity = INITIAL_DEPOSIT
@@ -419,7 +477,7 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r):
                 new_pos = OpenPosition(
                     sig_time=c_time, side=new_side, sig_type=sig['signal_type'],
                     entry=c_close, sl=sl_price, pos_size=pos_size,
-                    be_threshold=be_threshold,
+                    be_threshold=be_threshold, listing=listing, interval=interval,
                 )
                 open_positions.append(new_pos)
 
@@ -460,19 +518,19 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r):
 # ANALYSIS RUNNER
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def run_variant(variant_name, interval, signals, candles, candle_time_idx):
+def run_variant(variant_name, interval, signals, candles, candle_time_idx, listing):
     """Returns (trades, skipped_unusable_stop) — a passthrough of whichever engine runs."""
     cfg = VARIANTS[variant_name]
     if cfg['multi']:
-        return run_multi_position(signals, candles, candle_time_idx, cfg['use_sl'], cfg['be_at_r'])
+        return run_multi_position(signals, candles, candle_time_idx, cfg['use_sl'], cfg['be_at_r'], listing, interval)
     else:
-        return run_single_position(signals, candles, candle_time_idx, cfg['use_sl'], cfg['be_at_r'])
+        return run_single_position(signals, candles, candle_time_idx, cfg['use_sl'], cfg['be_at_r'], listing, interval)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # STATISTICS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def compute_stats(trades, label):
+def compute_stats(trades, label, costs_modelled):
     total = len(trades)
     if total == 0:
         return None
@@ -481,6 +539,8 @@ def compute_stats(trades, label):
     losing = [t for t in trades if t['pnl'] < 0]
     total_pnl = sum(t['pnl'] for t in trades)
     final_equity = trades[-1]['equity'] if trades else INITIAL_DEPOSIT
+    total_fees = sum(t.get('fee_cost', 0.0) for t in trades)
+    total_funding = sum(t.get('funding_cost', 0.0) for t in trades)
 
     win_rate = len(winning) / total * 100
     avg_pnl = total_pnl / total
@@ -504,8 +564,15 @@ def compute_stats(trades, label):
             max_dd = dd
             max_dd_pct = dd_pct
 
-    stopped = len([t for t in trades if t['status'] and 'Stopped' in t['status']])
+    # Mutually exclusive buckets (task-4-brief.md §5, C2): a breakeven stop-out
+    # status ('Stopped at breakeven' / 'Stopped at breakeven (gap)') counts only in
+    # be_stops now, never also in stopped. The old substring-only buckets ('Stopped'
+    # in status, 'breakeven' in status) counted such a trade in BOTH, inflating the
+    # printed SL-Out column by every breakeven stop — confirmed live as SL-Out 6 /
+    # BE 1 where only 5 were real (non-breakeven) stop-outs. stopped + be_stops is
+    # now every stopped trade, exactly once each. `opposite` is unaffected.
     be_stops = len([t for t in trades if t['status'] and 'breakeven' in t['status']])
+    stopped = len([t for t in trades if t['status'] and 'Stopped' in t['status'] and 'breakeven' not in t['status']])
     opposite = len([t for t in trades if t['status'] and 'opposite' in t['status']])
 
     # Average holding time (in candle bars)
@@ -530,6 +597,9 @@ def compute_stats(trades, label):
         'stopped': stopped,
         'be_stops': be_stops,
         'opposite': opposite,
+        'costs_modelled': costs_modelled,
+        'total_fees': total_fees,
+        'total_funding': total_funding,
     }
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -570,7 +640,7 @@ def write_equity_csv(trades, filepath, start_year=None):
 # EQUITY CURVES WITH DIFFERENT START POINTS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def run_from_start_year(variant_name, interval, signals, candles, candle_time_idx, start_year):
+def run_from_start_year(variant_name, interval, signals, candles, candle_time_idx, start_year, listing):
     """
     Returns trades only (not the skip count) — this exploratory per-start-year view
     doesn't report skipped-unusable-stop counts, only the main per-variant run does.
@@ -578,7 +648,7 @@ def run_from_start_year(variant_name, interval, signals, candles, candle_time_id
     filtered_signals = [s for s in signals if s['time'].year >= start_year]
     if not filtered_signals:
         return []
-    trades, _skipped = run_variant(variant_name, interval, filtered_signals, candles, candle_time_idx)
+    trades, _skipped = run_variant(variant_name, interval, filtered_signals, candles, candle_time_idx, listing)
     return trades
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -672,6 +742,15 @@ def plot_signal_distribution(signals, interval, chart_dir):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--symbol', default='BTCUSDT',
+                        help="Symbol to resolve in the registry for cost modelling (default: BTCUSDT, "
+                             "matching the BTCUSDT signals_*/candles_* files this script always loads).")
+    parser.add_argument('--data-source', default='venue', dest='data_source', choices=['venue', 'proxy'],
+                        help="registry.lookup data_source for --symbol (default: venue).")
+    args = parser.parse_args()
+
     base_dir = Path(__file__).parent
     chart_dir = base_dir / 'charts'
     chart_dir.mkdir(exist_ok=True)
@@ -704,6 +783,11 @@ def main():
         candles = load_candles(candle_path)
         candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
 
+        # Resolved once per (symbol, interval) — EXECUTION_MODEL.md §3 / task-4-brief.md
+        # §3. A symbol absent from the registry is a hard error (registry.UnknownListing),
+        # never a default.
+        listing = registry.lookup(args.symbol, args.data_source)
+
         print(f'\n{"#"*80}')
         print(f'  BTCUSDT {interval} — EMA Wave Strategy')
         print(f'  Signals: {len(signals)} | Candles: {len(candles)}')
@@ -730,14 +814,14 @@ def main():
         skipped_by_variant = {}
 
         for vname in VARIANTS:
-            trades, skipped_unusable_stop = run_variant(vname, interval, signals, candles, candle_time_idx)
+            trades, skipped_unusable_stop = run_variant(vname, interval, signals, candles, candle_time_idx, listing)
             all_results[vname] = trades
             skipped_by_variant[vname] = skipped_unusable_stop
 
             write_trades_csv(trades, base_dir / f'results_{vname}_{interval}.csv')
             write_equity_csv(trades, base_dir / f'equity_{vname}_{interval}.csv')
 
-            stats = compute_stats(trades, f'{vname} ({VARIANTS[vname]["label"]})')
+            stats = compute_stats(trades, f'{vname} ({VARIANTS[vname]["label"]})', listing.costs_modelled)
             all_stats.append((vname, stats))
 
         # Print summary table
@@ -761,6 +845,20 @@ def main():
             print(f'  {vname:<14} {s["avg_pnl"]:>10,.0f} {s["avg_pnl_pct"]:>7.2f}% '
                   f'{s["avg_win"]:>10,.0f} {s["avg_loss"]:>10,.0f}')
 
+        # Costs (EXECUTION_MODEL.md §2). `pnl` above is already net of these — this
+        # table exists so the fee/funding drag is separately visible, not to be
+        # subtracted again.
+        print(f'\n  {"Variant":<14} {"TotalFees$":>12} {"TotalFunding$":>14} {"CostsModelled":>14}')
+        print(f'  {"─"*58}')
+        for vname, s in all_stats:
+            if s is None:
+                continue
+            print(f'  {vname:<14} {s["total_fees"]:>12,.2f} {s["total_funding"]:>14,.2f} '
+                  f'{str(s["costs_modelled"]):>14}')
+        if not listing.costs_modelled:
+            print(f'\n  NOTE: {args.symbol} / data_source={args.data_source} does not model costs '
+                  f'(Tier B) — the P&L above is gross, NOT after-cost.')
+
         # Trades rejected for an unusable stop (EXECUTION_MODEL.md §1) — never
         # silently resized, so the cost of rejecting them must be visible here.
         print()
@@ -778,7 +876,7 @@ def main():
         for vname in VARIANTS:
             trades_by_start = {}
             for sy in start_years:
-                trades = run_from_start_year(vname, interval, signals, candles, candle_time_idx, sy)
+                trades = run_from_start_year(vname, interval, signals, candles, candle_time_idx, sy, listing)
                 if trades:
                     trades_by_start[sy] = trades
                     write_equity_csv(trades, base_dir / f'equity_{vname}_{interval}_from{sy}.csv')
@@ -793,7 +891,7 @@ def main():
             for sy in start_years:
                 if sy in trades_by_start:
                     t = trades_by_start[sy]
-                    st = compute_stats(t, '')
+                    st = compute_stats(t, '', listing.costs_modelled)
                     if st:
                         print(f'  {sy:<7} {st["total"]:>7} ${st["final_equity"]:>12,.0f} '
                               f'{st["return_pct"]:>8.1f}% {st["max_dd_pct"]:>7.1f}% {st["profit_factor"]:>6.2f}')

@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from analyze_multi import (
     load_signals, load_candles, run_variant, compute_stats, VARIANTS, INITIAL_DEPOSIT
 )
+import registry
 
 SYMBOLS = ['SP500', 'GOLD', 'EUR', 'NVDA', 'AAPL', 'TSLA', 'CL', 'XYZ100']
 COMPARE_VARIANTS = ['V1-SL', 'V3-BE1R']
@@ -22,6 +23,8 @@ def main():
     print(f'EMA Wave Strategy — Regime Filter Comparison')
     print(f'  ADX threshold: 25.0 (period 14)')
     print(f'  Initial deposit: ${INITIAL_DEPOSIT:,.0f}')
+    print(f'  NOTE: every SYMBOL here is data_source=proxy (Tier B, EXECUTION_MODEL.md §2) — '
+          f'no fees or funding are modelled; every P&L figure below is gross, NOT after-cost.')
     print()
 
     for vname in COMPARE_VARIANTS:
@@ -44,21 +47,25 @@ def main():
             candles = load_candles(candle_path)
             candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
 
+            # Every SYMBOL here is a bare Yahoo name (data_source=proxy, Tier B) —
+            # costs_modelled is always False, so both runs below are gross P&L.
+            listing = registry.lookup(symbol, 'proxy')
+
             # No filter
             nf_stats = None
             if nofilter_path.exists():
                 nf_signals = load_signals(nofilter_path)
                 if nf_signals:
-                    nf_trades, _nf_skipped = run_variant(vname, '1d', nf_signals, candles, candle_time_idx)
-                    nf_stats = compute_stats(nf_trades, f'{symbol} {vname} (no filter)')
+                    nf_trades, _nf_skipped = run_variant(vname, '1d', nf_signals, candles, candle_time_idx, listing)
+                    nf_stats = compute_stats(nf_trades, f'{symbol} {vname} (no filter)', listing.costs_modelled)
 
             # ADX filter
             adx_stats = None
             if adx_path.exists():
                 adx_signals = load_signals(adx_path)
                 if adx_signals:
-                    adx_trades, _adx_skipped = run_variant(vname, '1d', adx_signals, candles, candle_time_idx)
-                    adx_stats = compute_stats(adx_trades, f'{symbol} {vname} (ADX filter)')
+                    adx_trades, _adx_skipped = run_variant(vname, '1d', adx_signals, candles, candle_time_idx, listing)
+                    adx_stats = compute_stats(adx_trades, f'{symbol} {vname} (ADX filter)', listing.costs_modelled)
 
             if nf_stats and adx_stats:
                 delta_sig = adx_stats['total'] - nf_stats['total']

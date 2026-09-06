@@ -41,6 +41,7 @@ from analyze import (
     compute_stats,
 )
 from execution import resolve_bar_exit, is_usable_stop  # noqa: F401 — re-exported per finding I1
+import registry
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # MAIN
@@ -85,6 +86,11 @@ def main():
             print(f'  Skipping {symbol}: no signals')
             continue
 
+        # These 8 instruments are all Yahoo/Tier B (data_source='proxy') —
+        # EXECUTION_MODEL.md §2 "Proxy series carry no costs": costs_modelled is
+        # always False here, so every P&L figure below is gross, never after-cost.
+        listing = registry.lookup(symbol, 'proxy')
+
         buy_count = sum(1 for s in signals if s['signal'] == 'BUY')
         sell_count = sum(1 for s in signals if s['signal'] == 'SELL')
 
@@ -108,8 +114,8 @@ def main():
         symbol_results = {}
         skipped_by_variant = {}
         for vname in VARIANTS:
-            trades, skipped_unusable_stop = run_variant(vname, interval, signals, candles, candle_time_idx)
-            stats = compute_stats(trades, f'{symbol} {vname} ({VARIANTS[vname]["label"]})')
+            trades, skipped_unusable_stop = run_variant(vname, interval, signals, candles, candle_time_idx, listing)
+            stats = compute_stats(trades, f'{symbol} {vname} ({VARIANTS[vname]["label"]})', listing.costs_modelled)
             symbol_results[vname] = stats
             skipped_by_variant[vname] = skipped_unusable_stop
 
@@ -125,6 +131,9 @@ def main():
         # silently resized, so the cost of rejecting them must be visible here.
         for vname in VARIANTS:
             print(f'    {vname}: skipped (unusable stop): {skipped_by_variant[vname]}')
+        if not listing.costs_modelled:
+            print(f'    NOTE: {symbol} is data_source=proxy (Tier B) — no fees or funding are '
+                  f'modelled; the P&L above is gross, NOT after-cost.')
         print()
 
     # Cross-instrument comparison for V3-BE1R (best balanced variant)
