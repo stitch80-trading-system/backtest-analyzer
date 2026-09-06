@@ -35,6 +35,8 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 
+from execution import MIN_STOP_FRAC, is_usable_stop, resolve_bar_exit
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # CONFIGURATION
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -106,23 +108,34 @@ def load_candles(filepath):
 # POSITION SIZING
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def calc_position_size(equity, entry_price, sl_price):
+def calc_position_size(equity, entry_price, sl_price, side):
     """
     Position size in units of the asset.
     Risk = 1% of equity.
     Position_size = risk / |entry - sl|.
-    If no SL: use 10% of entry as fallback SL distance.
+    If no SL: use 10% of entry as fallback SL distance (deliberate V2-NoSL convention).
+    If SL is unusable (wrong side of entry, or too close to distinguish — see
+    execution.is_usable_stop / EXECUTION_MODEL.md §1), return None: the caller must
+    reject the trade rather than silently resizing it against a broken stop.
     """
     risk_amount = equity * RISK_PCT
     if sl_price is not None:
+        if not is_usable_stop(entry_price, sl_price, side):
+            return None
         sl_distance = abs(entry_price - sl_price)
     else:
         sl_distance = entry_price * FALLBACK_SL_PCT
 
-    if sl_distance < 0.01:
-        sl_distance = entry_price * FALLBACK_SL_PCT
-
     return risk_amount / sl_distance
+
+def _is_breakeven(stop, entry):
+    """
+    Relative breakeven classification (EXECUTION_MODEL.md §1) — replaces the old
+    absolute `== entry_price` / `< 0.01` tests, which misclassify on instruments
+    priced far from ~$1 (e.g. a 2%+ band on a $0.50 perp, or a blind spot on a
+    $100,000 one).
+    """
+    return stop is not None and abs(stop - entry) / entry < MIN_STOP_FRAC
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # SINGLE-POSITION ENGINE
@@ -134,9 +147,12 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
     - Opens position on signal
     - Closes on SL hit or next opposite signal
     - Optionally moves SL to breakeven after N×R profit
+
+    Returns (trades, skipped_unusable_stop).
     """
     equity = INITIAL_DEPOSIT
     trades = []
+    skipped_unusable_stop = 0
 
     for sig_idx, sig in enumerate(signals):
         entry_price = sig['close']
@@ -154,8 +170,12 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
 
         next_sig_time = signals[sig_idx + 1]['time'] if sig_idx + 1 < len(signals) else None
 
-        # Position sizing
-        pos_size = calc_position_size(equity, entry_price, sl_price)
+        # Position sizing. An unusable stop on a stop-using variant rejects the
+        # trade outright (EXECUTION_MODEL.md §1) rather than silently resizing it.
+        pos_size = calc_position_size(equity, entry_price, sl_price, side)
+        if pos_size is None:
+            skipped_unusable_stop += 1
+            continue
 
         # Breakeven threshold: distance in price terms
         be_threshold = None
@@ -168,33 +188,35 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
         status = None
         max_favorable = 0.0
 
+        # The entry bar is never stop-checked: entry is at this signal bar's close,
+        # so nothing after that close is tradeable on it. The stop first becomes
+        # live on bar e+1. This is deliberate (EXECUTION_MODEL.md §1 "The entry
+        # bar") — do not "fix" it into checking the entry bar itself.
         for ci in range(start_idx + 1, len(candles)):
             c = candles[ci]
+            is_last_bar = (ci == len(candles) - 1)
+            signal_on_bar = next_sig_time is not None and c['time'] >= next_sig_time
 
-            # New signal -> close at signal candle close
-            if next_sig_time and c['time'] >= next_sig_time:
-                ns_idx = candle_time_idx.get(next_sig_time)
-                close_price = candles[ns_idx]['close'] if ns_idx is not None else c['close']
-                next_side = signals[sig_idx + 1]['signal'] if sig_idx + 1 < len(signals) else None
-                if next_side and next_side != side:
-                    status = 'Closed by opposite signal'
-                else:
-                    status = 'Closed by same-direction signal'
+            exit_event = resolve_bar_exit(c, side, current_sl, signal_on_bar, is_last_bar)
+
+            if exit_event is not None:
+                close_price = exit_event.price
+                if exit_event.reason == 'gap':
+                    status = 'Stopped at breakeven (gap)' if _is_breakeven(current_sl, entry_price) else 'Stopped out (gap)'
+                elif exit_event.reason == 'stop':
+                    status = 'Stopped at breakeven' if _is_breakeven(current_sl, entry_price) else 'Stopped out'
+                elif exit_event.reason == 'signal':
+                    next_side = signals[sig_idx + 1]['signal'] if sig_idx + 1 < len(signals) else None
+                    if next_side and next_side != side:
+                        status = 'Closed by opposite signal'
+                    else:
+                        status = 'Closed by same-direction signal'
+                else:  # 'eod'
+                    status = 'Open (EOD)'
                 break
 
-            # Check SL
-            if current_sl is not None:
-                sl_hit = (side == 'BUY' and c['low'] <= current_sl) or \
-                         (side == 'SELL' and c['high'] >= current_sl)
-                if sl_hit:
-                    close_price = current_sl
-                    if current_sl == entry_price:
-                        status = 'Stopped at breakeven'
-                    else:
-                        status = 'Stopped out'
-                    break
-
-            # Track max favorable excursion for breakeven logic
+            # Track max favorable excursion for breakeven logic (only reached on
+            # bars where no exit fired above).
             if side == 'BUY':
                 favorable = c['high'] - entry_price
             else:
@@ -208,7 +230,7 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
                 if current_sl != entry_price:
                     current_sl = entry_price
 
-        # End of data
+        # End of data (no candles at all after the entry bar)
         if close_price is None:
             close_price = candles[-1]['close']
             status = 'Open (EOD)'
@@ -233,7 +255,7 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
             'status': status,
         })
 
-    return trades
+    return trades, skipped_unusable_stop
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # MULTI-POSITION ENGINE
@@ -261,21 +283,38 @@ class OpenPosition:
     def _pnl(self, price):
         return (price - self.entry) if self.side == 'BUY' else (self.entry - price)
 
-    def check_sl(self, high, low):
-        if self.current_sl is None or self.is_closed():
-            return False
-        hit = (self.side == 'BUY' and low <= self.current_sl) or \
-              (self.side == 'SELL' and high >= self.current_sl)
-        if hit:
-            self.close_price = self.current_sl
-            self.realized_pnl = self._pnl(self.current_sl) * self.pos_size
-            self.closed = True
-            if abs(self.current_sl - self.entry) < 0.01:
-                self.status = 'Stopped at breakeven'
-            else:
-                self.status = 'Stopped out'
-            return True
-        return False
+    def resolve(self, bar, signal_on_bar, is_last_bar):
+        """
+        Resolve this position against one bar via the shared execution.resolve_bar_exit
+        ordering rule (EXECUTION_MODEL.md §1). `signal_on_bar` must only be True when
+        this bar's signal is a REVERSAL for this position — the multi-position engine
+        never closes an existing position on a same-direction signal, so that case is
+        handled by the caller before this is invoked with signal_on_bar=True.
+
+        Returns the ExitEvent if the position closed on this bar (and records the
+        close/pnl/status as a side effect), else None.
+        """
+        if self.is_closed():
+            return None
+
+        event = resolve_bar_exit(bar, self.side, self.current_sl, signal_on_bar, is_last_bar)
+        if event is None:
+            return None
+
+        self.close_price = event.price
+        self.realized_pnl = self._pnl(event.price) * self.pos_size
+        self.closed = True
+
+        if event.reason == 'gap':
+            self.status = 'Stopped at breakeven (gap)' if _is_breakeven(self.current_sl, self.entry) else 'Stopped out (gap)'
+        elif event.reason == 'stop':
+            self.status = 'Stopped at breakeven' if _is_breakeven(self.current_sl, self.entry) else 'Stopped out'
+        elif event.reason == 'signal':
+            self.status = 'Closed by opposite signal'
+        else:  # 'eod'
+            self.status = 'End of data'
+
+        return event
 
     def update_favorable(self, high, low):
         if self.is_closed():
@@ -317,47 +356,66 @@ class OpenPosition:
 
 
 def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r):
+    """
+    Returns (trades, skipped_unusable_stop).
+    """
     equity = INITIAL_DEPOSIT
     trades = []
     open_positions = []
+    skipped_unusable_stop = 0
 
     signal_at = {s['time']: s for s in signals}
 
     for ci, candle in enumerate(candles):
         c_time, c_high, c_low, c_close = candle['time'], candle['high'], candle['low'], candle['close']
+        is_last_bar = (ci == len(candles) - 1)
 
         sig = signal_at.get(c_time)
         if sig is not None:
             new_side = sig['signal']
             current_side = open_positions[0].side if open_positions else None
 
-            # Opposite signal: close all
+            # Opposite signal: each already-open position is resolved against THIS
+            # bar first, so a gap or in-range stop on the reversal bar wins over the
+            # reversal close (EXECUTION_MODEL.md §1) — that ordering is defect 1/2
+            # (tasks 6.2/6.3) inside the multi-position engine. signal_on_bar=True
+            # here guarantees resolve() always fires (rule 3 catches whatever rules
+            # 1/2 didn't), so every open position closes this bar one way or another.
             if current_side is not None and current_side != new_side:
                 for pos in open_positions:
-                    if not pos.is_closed():
-                        pos.close_at(c_close, 'Closed by opposite signal')
-                        equity += pos.realized_pnl
-                        trades.append(pos.to_dict(equity))
+                    if pos.is_closed():
+                        continue
+                    pos.resolve(candle, signal_on_bar=True, is_last_bar=is_last_bar)
+                    equity += pos.realized_pnl
+                    trades.append(pos.to_dict(equity))
                 open_positions = []
 
             # Determine SL
             sl_price = sig['sl_price'] if use_sl else None
 
-            pos_size = calc_position_size(equity, c_close, sl_price)
+            # An unusable stop on a stop-using variant rejects the trade instead of
+            # resizing it (EXECUTION_MODEL.md §1) — the signal itself still closed
+            # any opposite-side positions above; only opening the new one is skipped.
+            pos_size = calc_position_size(equity, c_close, sl_price, new_side)
+            if pos_size is None:
+                skipped_unusable_stop += 1
+            else:
+                be_threshold = None
+                if be_at_r is not None and sl_price is not None:
+                    sl_distance = abs(c_close - sl_price)
+                    be_threshold = sl_distance * be_at_r
 
-            be_threshold = None
-            if be_at_r is not None and sl_price is not None:
-                sl_distance = abs(c_close - sl_price)
-                be_threshold = sl_distance * be_at_r
+                new_pos = OpenPosition(
+                    sig_time=c_time, side=new_side, sig_type=sig['signal_type'],
+                    entry=c_close, sl=sl_price, pos_size=pos_size,
+                    be_threshold=be_threshold,
+                )
+                open_positions.append(new_pos)
 
-            new_pos = OpenPosition(
-                sig_time=c_time, side=new_side, sig_type=sig['signal_type'],
-                entry=c_close, sl=sl_price, pos_size=pos_size,
-                be_threshold=be_threshold,
-            )
-            open_positions.append(new_pos)
-
-        # Process positions (skip entry candle)
+        # Process positions (skip entry candle — same deliberate rule as
+        # run_single_position, EXECUTION_MODEL.md §1 "The entry bar"). Any position
+        # still open here was not part of a same-bar reversal above (those were
+        # already resolved and removed), so signal_on_bar is always False.
         still_open = []
         for pos in open_positions:
             if pos.sig_time == c_time:
@@ -365,7 +423,8 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r):
                 continue
             if pos.is_closed():
                 continue
-            if pos.check_sl(c_high, c_low):
+            event = pos.resolve(candle, signal_on_bar=False, is_last_bar=is_last_bar)
+            if event is not None:
                 equity += pos.realized_pnl
                 trades.append(pos.to_dict(equity))
                 continue
@@ -373,7 +432,8 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r):
             still_open.append(pos)
         open_positions = still_open
 
-    # Close remaining
+    # Close remaining (only reachable when a position's entry bar was itself the
+    # last bar of the series, so the loop above never got to stop-check it)
     if open_positions:
         last_close = candles[-1]['close']
         for pos in open_positions:
@@ -383,13 +443,14 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r):
                 trades.append(pos.to_dict(equity))
 
     trades.sort(key=lambda t: t['time'])
-    return trades
+    return trades, skipped_unusable_stop
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # ANALYSIS RUNNER
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def run_variant(variant_name, interval, signals, candles, candle_time_idx):
+    """Returns (trades, skipped_unusable_stop) — a passthrough of whichever engine runs."""
     cfg = VARIANTS[variant_name]
     if cfg['multi']:
         return run_multi_position(signals, candles, candle_time_idx, cfg['use_sl'], cfg['be_at_r'])
@@ -499,10 +560,15 @@ def write_equity_csv(trades, filepath, start_year=None):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def run_from_start_year(variant_name, interval, signals, candles, candle_time_idx, start_year):
+    """
+    Returns trades only (not the skip count) — this exploratory per-start-year view
+    doesn't report skipped-unusable-stop counts, only the main per-variant run does.
+    """
     filtered_signals = [s for s in signals if s['time'].year >= start_year]
     if not filtered_signals:
         return []
-    return run_variant(variant_name, interval, filtered_signals, candles, candle_time_idx)
+    trades, _skipped = run_variant(variant_name, interval, filtered_signals, candles, candle_time_idx)
+    return trades
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # CHARTING
@@ -650,10 +716,12 @@ def main():
 
         all_results = {}
         all_stats = []
+        skipped_by_variant = {}
 
         for vname in VARIANTS:
-            trades = run_variant(vname, interval, signals, candles, candle_time_idx)
+            trades, skipped_unusable_stop = run_variant(vname, interval, signals, candles, candle_time_idx)
             all_results[vname] = trades
+            skipped_by_variant[vname] = skipped_unusable_stop
 
             write_trades_csv(trades, base_dir / f'results_{vname}_{interval}.csv')
             write_equity_csv(trades, base_dir / f'equity_{vname}_{interval}.csv')
@@ -681,6 +749,12 @@ def main():
                 continue
             print(f'  {vname:<14} {s["avg_pnl"]:>10,.0f} {s["avg_pnl_pct"]:>7.2f}% '
                   f'{s["avg_win"]:>10,.0f} {s["avg_loss"]:>10,.0f}')
+
+        # Trades rejected for an unusable stop (EXECUTION_MODEL.md §1) — never
+        # silently resized, so the cost of rejecting them must be visible here.
+        print()
+        for vname in VARIANTS:
+            print(f'  {vname}: skipped (unusable stop): {skipped_by_variant[vname]}')
 
         # Plot all variants
         plot_equity_curves(all_results, interval, chart_dir)
