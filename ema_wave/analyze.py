@@ -673,6 +673,18 @@ def run_variant(variant_name, interval, signals, candles, candle_time_idx, listi
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def compute_stats(trades, label, costs_modelled):
+    """
+    max_dd and max_dd_pct are tracked independently and may describe different
+    moments in the run (task-maxdd-brief.md): max_dd is the equity curve's
+    largest dollar drawdown, max_dd_pct is its largest percentage drawdown. On a
+    compounding equity curve these systematically diverge — the largest dollar
+    drawdown tends to land late, at high equity, where it is a small percentage,
+    while the largest percentage drawdown tends to land early, at low equity,
+    where it is a small dollar amount. Do not force them to share one
+    peak/trough pair (i.e. report the percentage AT the max-dollar-drawdown
+    point) — that pairing is the bug this docstring exists to prevent
+    reintroducing.
+    """
     total = len(trades)
     if total == 0:
         return None
@@ -699,16 +711,17 @@ def compute_stats(trades, label, costs_modelled):
 
     # Drawdown on equity curve
     peak = INITIAL_DEPOSIT
-    max_dd = 0
-    max_dd_pct = 0
+    max_dd = 0.0
+    max_dd_pct = 0.0
     for t in trades:
         eq = t['equity']
         if eq > peak:
             peak = eq
         dd = peak - eq
-        dd_pct = dd / peak * 100 if peak > 0 else 0
         if dd > max_dd:
             max_dd = dd
+        dd_pct = dd / peak * 100 if peak > 0 else 0
+        if dd_pct > max_dd_pct:
             max_dd_pct = dd_pct
 
     # Mutually exclusive buckets (task-4-brief.md §5, C2): a breakeven stop-out

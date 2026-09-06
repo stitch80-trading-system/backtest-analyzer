@@ -1,7 +1,8 @@
 """
 Tests for analyze.compute_stats: the stopped/be_stops bucket fix (task-4-brief.md
-§5, C2) and the costs_modelled/total_fees/total_funding fields it gains for the
-cost model (EXECUTION_MODEL.md §2, task 6.4).
+§5, C2), the costs_modelled/total_fees/total_funding fields it gains for the
+cost model (EXECUTION_MODEL.md §2, task 6.4), and the max_dd / max_dd_pct
+independent-tracking fix (task-maxdd-brief.md).
 """
 
 import pytest
@@ -112,3 +113,74 @@ def test_missing_fee_or_funding_cost_key_raises_keyerror():
     }
     with pytest.raises(KeyError):
         compute_stats([trade_missing_funding_cost], 'test', costs_modelled=True)
+
+
+def test_max_dd_and_max_dd_pct_can_come_from_different_trades():
+    """
+    task-maxdd-brief.md: max_dd (dollar) and max_dd_pct (percentage) are two
+    different statistics and must be tracked independently. Forcing max_dd_pct
+    to be "the percentage AT the trade with max dollar drawdown" understates it
+    whenever the true largest percentage drawdown happens on a different trade
+    — which is the systematic case on any compounding equity curve.
+
+    Equity path: 100k (start) -> 80k (dip) -> 500k (new peak) -> 450k (dip).
+    Hand-computed against each trade's own peak-so-far:
+      trade 1: peak=100_000, eq=80_000  -> dd=20_000   dd_pct=20.0
+      trade 2: peak=500_000, eq=500_000 -> dd=0        dd_pct=0.0   (new peak)
+      trade 3: peak=500_000, eq=450_000 -> dd=50_000   dd_pct=10.0
+
+    The largest DOLLAR drawdown is trade 3 ($50,000). The largest PERCENTAGE
+    drawdown is trade 1 (20.0%) — a different trade. So the correct statistics
+    are max_dd == 50_000 (from trade 3) and max_dd_pct == 20.0 (from trade 1).
+
+    This test fails on the pre-fix code, which only ever updates max_dd_pct
+    inside the `if dd > max_dd` branch, so it reports trade 3's percentage
+    (10.0) instead of the true maximum (20.0). Observed pre-fix value,
+    verified by running this test against the pre-fix drawdown block:
+    max_dd_pct == 10.0 (see task-maxdd-report.md).
+    """
+    trades = [
+        _trade(-20_000, 'Closed by opposite signal', equity=80_000),
+        _trade(420_000, 'Closed by opposite signal', equity=500_000),
+        _trade(-50_000, 'Closed by opposite signal', equity=450_000),
+    ]
+
+    stats = compute_stats(trades, 'test', costs_modelled=True)
+
+    assert stats['max_dd'] == 50_000
+    assert stats['max_dd_pct'] == 20.0
+
+
+def test_max_dd_monotonically_rising_curve_is_zero():
+    """A curve that only ever makes new equity highs has no drawdown at all."""
+    trades = [
+        _trade(10_000, 'Closed by opposite signal', equity=110_000),
+        _trade(10_000, 'Closed by opposite signal', equity=120_000),
+        _trade(10_000, 'Closed by opposite signal', equity=130_000),
+    ]
+
+    stats = compute_stats(trades, 'test', costs_modelled=True)
+
+    assert stats['max_dd'] == 0
+    assert stats['max_dd_pct'] == 0
+
+
+def test_max_dd_only_falling_curve_dollar_and_pct_agree_on_the_same_trade():
+    """
+    When equity only ever falls, the peak never resets off INITIAL_DEPOSIT, so
+    dd and dd_pct grow together trade over trade and the deepest trade is both
+    the max-dollar and the max-percentage drawdown — the one case where
+    tracking them independently still agrees with tracking them at the same
+    moment, by construction (not because the two statistics are the same
+    thing).
+    """
+    trades = [
+        _trade(-10_000, 'Stopped out', equity=90_000),
+        _trade(-10_000, 'Stopped out', equity=80_000),
+        _trade(-10_000, 'Stopped out', equity=70_000),
+    ]
+
+    stats = compute_stats(trades, 'test', costs_modelled=True)
+
+    assert stats['max_dd'] == 30_000
+    assert stats['max_dd_pct'] == 30.0
