@@ -217,7 +217,7 @@ Consolidated JSON, one object:
 ```
 run       { generated_at, git_sha, config{...}, universe_version, initial_deposit }
 series[]  { symbol, interval, data_source, tier, bars, first_bar, last_bar,
-            segments_discarded, ohlc_repairs, skipped_unusable_stop }
+            segments_discarded, ohlc_repairs, skipped_unusable_stop_v1_sl }
 variants[] per series { name, engine_expressible: bool, may_gate_capital: bool, metrics{...} }
 portfolio { caps{...}, equity_curve[], trades[], rejected_signals[], metrics{...} }
 ```
