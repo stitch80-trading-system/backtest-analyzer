@@ -26,6 +26,8 @@ from analyze import (
     _require_data_files,
     _resolve_data_paths,
     _results_filename,
+    _segment_label,
+    _segment_signal_counts,
     _select_segments,
     _symbol_banner,
     _symbol_interval_title,
@@ -338,23 +340,31 @@ def test_select_segments_unknown_mode_raises_value_error():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _data_quality_block (task 6.G — printed once per (symbol, interval) in main())
+# _data_quality_block (task 6.G, extended by task-guards-findings-r1.md C1/I2/I3
+# — printed once per (symbol, interval) in main(), and unconditionally in
+# analyze_multi.py's main() too)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_data_quality_block_clean_series_matches_the_spec_format(tmp_path):
-    """Pins the exact format from task-guards-brief.md's G3 section:
+    """Pins the format from task-guards-brief.md's G3 section, extended per C1
+    to also carry the resolved gap tolerance that produced `segments`:
     '  Data quality — <symbol> <interval>:' then a 'bars: N   OHLC repairs: N
-    segments: N   using: <start> -> <end> (N bars)' line, with no discarded
-    line at all when nothing was discarded."""
+    segments: N (max_gap_intervals=M, data_source=D)   using: <start> -> <end>
+    (N bars)' line, with no discarded line at all when nothing was discarded
+    and no non-positive line when `offending` is empty."""
     candles = [bar(datetime(2024, 1, 1) + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(3)]
     repair_report = RepairReport(bars_checked=3, bars_repaired=0, first_examples=[])
-    segments = segment_series(candles, '4h')
+    segments = segment_series(candles, '4h', data_source='venue')
 
-    block = _data_quality_block('BTCUSDT', '4h', candles, repair_report, segments, segments)
+    block = _data_quality_block(
+        'BTCUSDT', '4h', candles, repair_report,
+        segments=segments, segments_to_run=segments,
+        max_gap_intervals=3, data_source='venue')
 
     assert block == (
         '  Data quality — BTCUSDT 4h:\n'
-        '    bars: 3   OHLC repairs: 0   segments: 1   using: 2024-01-01 -> 2024-01-01 (3 bars)'
+        '    bars: 3   OHLC repairs: 0   segments: 1 (max_gap_intervals=3, data_source=venue)'
+        '   using: 2024-01-01 -> 2024-01-01 (3 bars)'
     )
 
 
@@ -363,7 +373,10 @@ def test_data_quality_block_reports_nonzero_repairs():
     repair_report = RepairReport(bars_checked=3, bars_repaired=2, first_examples=[])
     segments = segment_series(candles, '4h')
 
-    block = _data_quality_block('JPY', '1d', candles, repair_report, segments, segments)
+    block = _data_quality_block(
+        'JPY', '1d', candles, repair_report,
+        segments=segments, segments_to_run=segments,
+        max_gap_intervals=3, data_source='venue')
 
     assert 'OHLC repairs: 2' in block
 
@@ -378,9 +391,12 @@ def test_data_quality_block_lists_every_discarded_segment_with_span_and_bar_coun
     segments = segment_series(candles, '4h')
     assert len(segments) == 2  # sanity: the 3-day hole did split them
 
-    block = _data_quality_block('BTCUSDT', '4h', candles, repair_report, segments, [segments[1]])
+    block = _data_quality_block(
+        'BTCUSDT', '4h', candles, repair_report,
+        segments=segments, segments_to_run=[segments[1]],
+        max_gap_intervals=3, data_source='venue')
 
-    assert 'segments: 2' in block
+    assert 'segments: 2 (max_gap_intervals=3, data_source=venue)' in block
     assert f'using: {segments[1].start_time.strftime("%Y-%m-%d")}' in block
     discarded_line = f'    discarded: {segments[0].start_time.strftime("%Y-%m-%d")} -> {segments[0].end_time.strftime("%Y-%m-%d")} (3 bars)'
     assert discarded_line in block
@@ -395,6 +411,149 @@ def test_data_quality_block_all_segments_running_shows_no_discards():
     repair_report = RepairReport(bars_checked=len(candles), bars_repaired=0, first_examples=[])
     segments = segment_series(candles, '4h')
 
-    block = _data_quality_block('BTCUSDT', '4h', candles, repair_report, segments, segments)
+    block = _data_quality_block(
+        'BTCUSDT', '4h', candles, repair_report,
+        segments=segments, segments_to_run=segments,
+        max_gap_intervals=3, data_source='venue')
 
     assert 'discarded' not in block
+
+
+def test_data_quality_block_prints_resolved_proxy_tolerance_not_the_venue_default():
+    """C1: the whole point is that the resolved number is visible and can
+    differ from the unconditional-3 default — printed here as 5 for a proxy
+    1d series, not silently 3."""
+    candles = [bar(datetime(2024, 1, 1) + timedelta(days=i), 10, 11, 9, 10) for i in range(3)]
+    repair_report = RepairReport(bars_checked=3, bars_repaired=0, first_examples=[])
+    segments = segment_series(candles, '1d', data_source='proxy')
+
+    block = _data_quality_block(
+        'JPY', '1d', candles, repair_report,
+        segments=segments, segments_to_run=segments,
+        max_gap_intervals=5, data_source='proxy')
+
+    assert 'max_gap_intervals=5, data_source=proxy' in block
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# _data_quality_block — I2 (non-positive bars surfaced) / I3 (no-segments variant,
+# analyze_multi.py's call)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_data_quality_block_omits_non_positive_line_when_offending_is_empty():
+    candles = [bar(datetime(2024, 1, 1), 10, 11, 9, 10)]
+    repair_report = RepairReport(bars_checked=1, bars_repaired=0, first_examples=[])
+
+    block = _data_quality_block('BTCUSDT', '4h', candles, repair_report, offending=[])
+
+    assert 'non-positive' not in block
+
+
+def test_data_quality_block_reports_non_positive_count_when_offending_present():
+    """I2: --allow-nonpositive's override used to leave no trace in the printed
+    output — a wall of downstream 'skipped (unusable stop)' read as a strategy
+    result rather than a waived data refusal. The count must be visible and
+    explicitly marked '(allowed)', since offending is only ever non-empty when
+    the run was allowed to proceed past it."""
+    offending_bar = bar(datetime(2020, 4, 20), 17.85, 25.5, -14.0, -37.63)
+    candles = [offending_bar]
+    repair_report = RepairReport(bars_checked=1, bars_repaired=0, first_examples=[])
+
+    block = _data_quality_block('CL', '1d', candles, repair_report, offending=[offending_bar])
+
+    assert 'non-positive bars: 1 (allowed)' in block
+
+
+def test_data_quality_block_without_segments_omits_all_segment_related_lines():
+    """I3: analyze_multi.py's call — G2 is not wired into that file, so
+    `segments` is None. The block must still print (unconditionally, per I3),
+    with only the bars/repairs (and non-positive, if any) lines — no
+    'segments:'/'using:'/'discarded:' content, since none of that was computed."""
+    candles = [bar(datetime(2024, 1, 1), 10, 11, 9, 10)]
+    repair_report = RepairReport(bars_checked=1, bars_repaired=1, first_examples=[])
+
+    block = _data_quality_block('CL', '1d', candles, repair_report, offending=[])
+
+    assert block == '  Data quality — CL 1d:\n    bars: 1   OHLC repairs: 1'
+    assert 'segments' not in block
+    assert 'using' not in block
+    assert 'discarded' not in block
+
+
+def test_data_quality_block_without_segments_still_reports_non_positive():
+    offending_bar = bar(datetime(2020, 4, 20), 17.85, 25.5, -14.0, -37.63)
+    candles = [offending_bar]
+    repair_report = RepairReport(bars_checked=1, bars_repaired=0, first_examples=[])
+
+    block = _data_quality_block('CL', '1d', candles, repair_report, offending=[offending_bar])
+
+    assert block == (
+        '  Data quality — CL 1d:\n'
+        '    bars: 1   OHLC repairs: 0\n'
+        '    non-positive bars: 1 (allowed)'
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# _segment_label (reviewer's "cannot verify" note — --segment all's per-segment
+# filename disambiguation, extracted out of main() so it is directly testable)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _seg_for_label(bars):
+    t0 = datetime(2024, 1, 1)
+    return Segment(start_idx=0, end_idx=bars - 1, start_time=t0, end_time=t0, bars=bars)
+
+
+def test_segment_label_single_segment_stays_the_bare_symbol():
+    """The common path — --segment longest (default) on a series with no gap —
+    must produce byte-identical filenames to before G2 existed."""
+    segments_to_run = [_seg_for_label(10)]
+    assert _segment_label('BTCUSDT', 1, segments_to_run) == 'BTCUSDT'
+
+
+def test_segment_label_multi_segment_gets_a_seg_suffix():
+    segments_to_run = [_seg_for_label(3), _seg_for_label(9)]
+    assert _segment_label('BTCUSDT', 1, segments_to_run) == 'BTCUSDT_seg1'
+    assert _segment_label('BTCUSDT', 2, segments_to_run) == 'BTCUSDT_seg2'
+
+
+def test_segment_label_multi_segment_labels_never_collide():
+    segments_to_run = [_seg_for_label(3), _seg_for_label(9), _seg_for_label(1)]
+    labels = {_segment_label('BTCUSDT', n, segments_to_run) for n in (1, 2, 3)}
+    assert len(labels) == 3
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# _segment_signal_counts (task-guards-findings-r1.md I4 — out-of-segment signals
+# counted and printed, not silently dropped)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_segment_signal_counts_all_signals_in_segment():
+    seg_candle_time_idx = {0: 0, 1: 1, 2: 2}
+    signals = [signal(0, 'BUY', close=100), signal(1, 'SELL', close=90)]
+
+    in_segment, out_of_segment = _segment_signal_counts(signals, seg_candle_time_idx)
+
+    assert in_segment == 2
+    assert out_of_segment == 0
+
+
+def test_segment_signal_counts_some_signals_out_of_segment():
+    """The I4 failure scenario: a segment covering only times {2, 3} but signals
+    also exist at times 0 and 1 (inside a discarded span)."""
+    seg_candle_time_idx = {2: 0, 3: 1}
+    signals = [signal(0, 'BUY', close=100), signal(1, 'SELL', close=90), signal(2, 'BUY', close=95)]
+
+    in_segment, out_of_segment = _segment_signal_counts(signals, seg_candle_time_idx)
+
+    assert in_segment == 1
+    assert out_of_segment == 2
+
+
+def test_segment_signal_counts_sum_to_total_signals():
+    seg_candle_time_idx = {1: 0}
+    signals = [signal(0, 'BUY', close=100), signal(1, 'SELL', close=90), signal(2, 'BUY', close=95)]
+
+    in_segment, out_of_segment = _segment_signal_counts(signals, seg_candle_time_idx)
+
+    assert in_segment + out_of_segment == len(signals)

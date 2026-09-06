@@ -41,6 +41,11 @@ from analyze import (
     # file gets the same guard behaviour as analyze.py's main() without
     # reimplementing repair_ohlc/check_positive_prices itself.
     _load_and_guard_candles,
+    # The same printed block analyze.py uses (task-guards-findings-r1.md I3):
+    # called with segments=None here, since G2 is not wired into this file (see
+    # the comment at the call site below) — the block still prints
+    # unconditionally either way, clean or not.
+    _data_quality_block,
     calc_position_size, _is_breakeven,
     run_single_position, run_multi_position, run_variant,
     # compute_stats is also analyze.py's, not a local copy: the old local version
@@ -101,17 +106,20 @@ def main():
         # above). G2 (segmentation) is not wired in here: the gap evidence
         # (task-guards-brief.md) is specific to the venue 4h series analyze.py
         # handles, not this file's Yahoo/Tier-B 1d instruments.
-        candles, repair_report, _offending = _load_and_guard_candles(
+        candles, repair_report, offending = _load_and_guard_candles(
             candle_path, symbol, interval, args.allow_nonpositive)
         candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
 
-        # G3's repair count is reported per series (EXECUTION_MODEL.md §4)
-        # whenever it's non-zero — the engine's ATR was computed from the
-        # unrepaired bounds, which is not undoable here.
-        if repair_report.bars_repaired:
-            print(f'  NOTE: {symbol}: {repair_report.bars_repaired}/{repair_report.bars_checked} bars '
-                  f'had OHLC bounds repaired (low/high widened to contain open/close) — '
-                  f'see EXECUTION_MODEL.md §4.')
+        # Printed unconditionally — clean or not (task-guards-findings-r1.md I3:
+        # the old `if repair_report.bars_repaired:`-guarded NOTE meant "no note"
+        # could mean either "checked, zero repairs" or "the guard never ran";
+        # "a clean series still prints the block — silence is not evidence of
+        # cleanliness"). segments=None: G2 is not wired into this file, so the
+        # block omits the segment-related lines and prints only bars/repairs/
+        # non-positive-if-any (I2's `non-positive bars: N (allowed)`, whenever
+        # `offending` is non-empty — only possible with --allow-nonpositive).
+        print()
+        print(_data_quality_block(symbol, interval, candles, repair_report, offending))
 
         if not signals:
             print(f'  Skipping {symbol}: no signals')

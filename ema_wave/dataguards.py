@@ -106,23 +106,75 @@ def _segment_from_indices(candles, start_idx, end_idx):
     )
 
 
-def segment_series(candles, interval, max_gap_intervals=3):
+def resolve_max_gap_intervals(max_gap_intervals, data_source, interval):
     """
-    Split `candles` wherever consecutive bars are spaced more than
-    `max_gap_intervals` interval-durations apart (EXECUTION_MODEL.md §4) — BTC,
-    ETH, SOL and ARB at 4h are each missing 2,262-2,356 bars, every gap ending at
-    exactly 2024-05-25T20:00Z (one venue boundary), and the EMA ribbon/ATR/every
+    The gap tolerance `segment_series` actually uses, in units of the series'
+    own bar duration (EXECUTION_MODEL.md §4, task-guards-findings-r1.md C1).
+
+    An explicitly passed `max_gap_intervals` always wins, unconditionally —
+    callers (main()'s `--max-gap-intervals`, or a future caller that knows
+    better) can always override. When it is None, the default is resolved from
+    `data_source`:
+
+      - `data_source='venue'`, any interval: 3. A 24/7 feed where any missing
+        bar is real. This is the original, unconditional default and is
+        unchanged.
+      - `data_source='proxy'`, `interval='1d'`: 5 (120h). Covers a Thu-close ->
+        Tue-open closure — a Good Friday, or a Thanksgiving-style Wed/Thu/Fri
+        closure plus its weekend. The longest routine US equity closure in the
+        2015+ window is ~4 calendar days. The old universal-3 (72h) tolerance
+        applied to calendar-gapped daily data split on every such holiday (a
+        Good Friday alone is 96h > 72h) and fragmented a real, unbroken series
+        into a handful of segments — reported as one innocuous `discarded:`
+        line, with `--segment longest` then quietly running a few months of a
+        decade of history.
+      - `data_source='proxy'`, any other interval: 3. No evidence yet motivates
+        widening this case, and task-guards-brief.md is explicit: do not build
+        a holiday calendar to guess one — that is Phase 7 scope, if ever.
+
+    This function only makes the number explicit, source-aware, and auditable:
+    callers print exactly what it resolved to (see analyze._data_quality_block)
+    rather than leaving the tolerance an assumed magic number.
+    """
+    if max_gap_intervals is not None:
+        return max_gap_intervals
+    if data_source == 'proxy' and interval == '1d':
+        return 5
+    return 3
+
+
+def segment_series(candles, interval, max_gap_intervals=None, data_source='venue'):
+    """
+    Split `candles` wherever consecutive bars are spaced more than the resolved
+    gap tolerance apart (EXECUTION_MODEL.md §4) — BTC, ETH, SOL and ARB at 4h
+    are each missing 2,262-2,356 bars, every gap ending at exactly
+    2024-05-25T20:00Z (one venue boundary), and the EMA ribbon/ATR/every
     derived stop must never be computed straight across that hole.
+
+    The tolerance is `max_gap_intervals` interval-durations. When
+    `max_gap_intervals` is None (the default), it is resolved from
+    `data_source` and `interval` by `resolve_max_gap_intervals` — see that
+    function for the full reasoning (task-guards-findings-r1.md C1). An
+    explicitly passed `max_gap_intervals` always wins over the resolved
+    default.
 
     Uses `costs.bar_hours(interval)` for the interval's own duration rather than
     re-deriving it; an unknown interval propagates costs.UnknownInterval
     uncaught — there is no sensible gap tolerance for an interval this codebase
     doesn't otherwise recognise.
 
-    A gap of exactly `max_gap_intervals` intervals does NOT split (still within
-    tolerance); one interval more does. A contiguous series (no gap at all)
-    yields exactly one Segment covering every candle — the common path, not a
-    special case: the loop below simply never finds a gap to split on.
+    A gap of exactly the resolved `max_gap_intervals` does NOT split (still
+    within tolerance); one interval more does. A contiguous series (no gap at
+    all) yields exactly one Segment covering every candle — the common path,
+    not a special case: the loop below simply never finds a gap to split on.
+
+    `candles` must already be in strictly chronological order
+    (task-guards-findings-r1.md M3) — `load_candles` does not sort or
+    de-duplicate, and an out-of-order or duplicated timestamp would otherwise
+    produce a `gap_hours <= 0` that never splits, silently spanning whatever
+    the disorder was hiding. Raises ValueError the first time a bar's
+    timestamp does not strictly follow the one before it, naming the index and
+    both timestamps.
 
     `candles` must be non-empty (raises ValueError — there is no sensible
     Segment for zero bars).
@@ -131,12 +183,19 @@ def segment_series(candles, interval, max_gap_intervals=3):
         raise ValueError('segment_series: candles is empty')
 
     interval_hours = bar_hours(interval)  # let UnknownInterval propagate
+    max_gap_intervals = resolve_max_gap_intervals(max_gap_intervals, data_source, interval)
     max_gap_hours = max_gap_intervals * interval_hours
 
     segments = []
     seg_start = 0
     for i in range(1, len(candles)):
         gap_hours = (candles[i]['time'] - candles[i - 1]['time']).total_seconds() / 3600.0
+        if gap_hours <= 0:
+            raise ValueError(
+                f'segment_series: candles are not strictly chronological at index {i} '
+                f'({candles[i - 1]["time"].isoformat()} -> {candles[i]["time"].isoformat()}) — '
+                f'load_candles does not sort or de-duplicate; sort/de-duplicate the input first.'
+            )
         if gap_hours > max_gap_hours:
             segments.append(_segment_from_indices(candles, seg_start, i - 1))
             seg_start = i

@@ -10,7 +10,14 @@ from pathlib import Path
 # Reuse the multi-instrument analyzer's engine
 sys.path.insert(0, str(Path(__file__).parent))
 from analyze_multi import (
-    load_signals, load_candles, run_variant, compute_stats, VARIANTS, INITIAL_DEPOSIT
+    load_signals, load_candles, run_variant, compute_stats, VARIANTS, INITIAL_DEPOSIT,
+    # G3 then G1 (EXECUTION_MODEL.md §4, task-guards-findings-r1.md I1) — this
+    # file used to call the raw, unguarded load_candles directly, so it could
+    # silently compute through CL's negative April 2020 prices and Yahoo's
+    # OHLC-range violations while analyze.py/analyze_multi.py both refused or
+    # repaired on the same files, with no indication the three tools disagreed.
+    # Re-exported through analyze_multi (see that file's own import comment).
+    _load_and_guard_candles,
 )
 import registry
 
@@ -18,6 +25,16 @@ SYMBOLS = ['SP500', 'GOLD', 'EUR', 'NVDA', 'AAPL', 'TSLA', 'CL', 'XYZ100']
 COMPARE_VARIANTS = ['V1-SL', 'V3-BE1R']
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--allow-nonpositive', action='store_true', dest='allow_nonpositive',
+                        help="G1 (EXECUTION_MODEL.md §4): proceed past a non-positive open/high/low/"
+                             "close bar instead of raising dataguards.NonPositivePrice. Off by "
+                             "default. CL is in this file's fixed SYMBOLS list and carries its "
+                             "April 2020 WTI settlement (close -37.63), so this flag is what lets "
+                             "the comparison reach CL instead of raising.")
+    args = parser.parse_args()
+
     base_dir = Path(__file__).parent
 
     print(f'EMA Wave Strategy — Regime Filter Comparison')
@@ -44,7 +61,13 @@ def main():
             if not candle_path.exists():
                 continue
 
-            candles = load_candles(candle_path)
+            # G3 then G1 (EXECUTION_MODEL.md §4, task-guards-findings-r1.md I1)
+            # — repair_report/offending are unused here, mirroring this file's
+            # existing minimal-fix scope: the guard behaviour (refuse or
+            # repair, matching analyze.py/analyze_multi.py) is what I1 asks
+            # for, not a new printed block for this file's own table format.
+            candles, _repair_report, _offending = _load_and_guard_candles(
+                candle_path, symbol, '1d', args.allow_nonpositive)
             candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
 
             # Every SYMBOL here is a bare Yahoo name (data_source=proxy, Tier B) —

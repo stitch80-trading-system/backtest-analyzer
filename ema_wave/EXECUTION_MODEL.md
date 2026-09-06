@@ -148,9 +148,9 @@ Handoff §5 assigns these three to Phase 6. Each is a loud failure, never a sile
 
 **G1 — non-positive prices.** `CL` closed at −37.63 on 2020-04-20. Percentage arithmetic,
 log returns and stop distances are undefined across a sign change, and computing through them
-yields plausible-looking nonsense. A series containing any `low <= 0` or `close <= 0`
-**refuses to run** and names the offending bars. `--allow-nonpositive` overrides it for
-someone who has read this paragraph.
+yields plausible-looking nonsense. A series containing any bar with a non-positive `open`,
+`high`, `low` or `close` **refuses to run** and names the offending bars. `--allow-nonpositive`
+overrides it for someone who has read this paragraph.
 
 **G2 — series gaps.** `BTC`, `ETH`, `SOL` and `ARB` at 4h are each missing 2,262–2,356 bars,
 every gap ending at `2024-05-25T20:00Z` — one venue boundary, not four faults. EMA ribbon,
@@ -167,6 +167,19 @@ one bad bar should not fragment a series, and an unrepaired bar makes the stop-h
 self-contradictory — a stop between `high` and `close` reads as "not hit" on a bar that
 closed through it. The engine's ATR was computed from the unrepaired bounds; that is not
 undoable here and is a stated limitation of any Tier B claim.
+
+**Ordering: G3 runs before G1.** The loader repairs OHLC bounds first, then checks positivity
+on the repaired data, and this order is load-bearing, not incidental. Repair only ever widens
+`low` downward or `high` upward to enclose `open`/`close`, and never touches `open` or `close`
+themselves. So repair can turn a bar with a spurious non-positive `high` (an OHLC-range
+artifact — `high` recorded below `low`/`open`/`close` by a data glitch, not a real quote) into
+a fully positive, internally consistent bar, but it can never repair away a genuinely
+non-positive `open`, `low` or `close` — `CL`'s actual −37.63 settlement is still caught
+regardless of ordering, because repair cannot touch any of those three fields. Running repair
+first means G1 judges the bars that will actually be traded — the repaired ones — so a
+`high < low` artifact that widening resolves into a fully positive bar is correctly not
+flagged as a negative-price series. Checking positivity before repairing would flag that
+artifact as a negative-price event it never was.
 
 ---
 

@@ -148,12 +148,31 @@ def _require_data_files(sig_path, candle_path, symbol, interval):
 
 def _load_and_guard_candles(candle_path, symbol, interval, allow_nonpositive):
     """
-    Load a candles CSV and run G3 then G1 on it (EXECUTION_MODEL.md §4's wiring:
-    repair the OHLC bounds first, then check positivity on the repaired data —
-    repairing after checking would let a violating bar escape the positivity
-    check). G2 (segment_series) is deliberately not run here: it needs the
-    interval's bar duration and produces a list of Segments to choose among, so
-    main() applies it once it also has `args.segment` in hand — see
+    Load a candles CSV and run G3 then G1 on it (EXECUTION_MODEL.md §4's wiring).
+
+    The order is load-bearing, not incidental (task-guards-findings-r1.md M1 —
+    this docstring previously stated the opposite rationale; that was wrong and
+    has been corrected here and in EXECUTION_MODEL.md §4). repair_ohlc only
+    ever widens `low` downward or `high` upward to enclose `open`/`close`, and
+    never touches `open`/`close` themselves. So repair can turn a bar with a
+    spurious non-positive `high` (an OHLC-range artifact — `high` recorded
+    below `low`/`open`/`close` by a data glitch, not a real quote) into a fully
+    positive, internally consistent bar, but it can never repair away a
+    genuinely non-positive `open`, `low` or `close` — CL's actual -37.63
+    settlement is caught by check_positive_prices regardless of ordering,
+    because repair cannot touch any of those three fields. Running repair
+    first means G1 judges the bars that will actually be traded — the repaired
+    ones — so a `high < low` artifact that widening resolves into a fully
+    positive bar is correctly NOT flagged as a negative-price series. Checking
+    positivity BEFORE repairing would flag that artifact as a negative-price
+    event it never was (verified against the module: bar(open=5, high=-1,
+    low=3, close=4) — checking first flags it on `high <= 0`; repairing first
+    widens `high` to 5 and it is not flagged, correctly, since open/low/close
+    were positive all along).
+
+    G2 (segment_series) is deliberately not run here: it needs the interval's
+    bar duration and produces a list of Segments to choose among, so main()
+    applies it once it also has `args.segment` in hand — see
     _select_segments.
 
     A new function rather than teaching this to load_candles itself: load_candles
@@ -785,34 +804,90 @@ def _cost_table_header():
     """
     return f'  {"Variant":<14} {"TotalFees$":>12} {"NetFunding$":>14} {"CostsModelled":>14}'
 
-def _data_quality_block(symbol, interval, candles, repair_report, segments, segments_to_run):
+def _data_quality_block(symbol, interval, candles, repair_report, offending=(),
+                          segments=None, segments_to_run=None,
+                          max_gap_intervals=None, data_source=None):
     """
-    The per-series data-quality block (EXECUTION_MODEL.md §4, task-guards-brief.md),
-    printed before the variant tables for every (symbol, interval) run —
-    unconditionally, clean or not: "a clean series still prints the block —
-    silence is not evidence of cleanliness." Reports G3's repair count, G2's
-    total segment count, which segment(s) are about to run (`segments_to_run`),
-    and — whenever a segment is being discarded — its bar count and time range.
+    The per-series data-quality block (EXECUTION_MODEL.md §4, task-guards-brief.md,
+    task-guards-findings-r1.md C1/I2/I3), printed before the variant tables for
+    every (symbol, interval) run — unconditionally, clean or not: "a clean
+    series still prints the block — silence is not evidence of cleanliness."
 
-    `candles` is the full (repaired, positivity-checked, but NOT yet sliced to a
-    segment) series, so `bars` here is the whole series' length, not any one
+    Always reports `bars` (the whole, un-sliced series length) and G3's repair
+    count. Reports G1's `non-positive bars: N (allowed)` only when `offending`
+    is non-empty — i.e. only when --allow-nonpositive actually let a run past a
+    non-positive bar (task-guards-findings-r1.md I2: before this fix, the
+    override left no trace in the printed output at all, so a wall of
+    downstream "skipped (unusable stop)" read as a strategy result rather than
+    a waived data refusal).
+
+    G2 reporting (`segments`/`segments_to_run`/`max_gap_intervals`/
+    `data_source`) is opt-in: pass all four (as analyze.py's main() does) to
+    also report the resolved gap tolerance that produced `segments` (C1 — a
+    silent magic number is what let the `1d` proxy tolerance fragment a real
+    series and report it as one innocuous line, so the resolved value must be
+    visible here, not just used), which segment(s) are about to run, and —
+    whenever a segment is discarded — its bar count and time range. Leave
+    `segments` as None (analyze_multi.py's call, task-guards-findings-r1.md I3
+    — G2 is not wired into that file) to omit all of the segment-related
+    lines; the block still prints unconditionally either way.
+
+    `candles` is the full (repaired, positivity-checked, but NOT yet sliced to
+    a segment) series, so `bars` here is the whole series' length, not any one
     segment's — segments_to_run's own `bars` fields cover the latter.
     """
     def _span(seg):
         return f'{seg.start_time.strftime("%Y-%m-%d")} -> {seg.end_time.strftime("%Y-%m-%d")} ({seg.bars} bars)'
 
-    using = ', '.join(_span(s) for s in segments_to_run)
-    lines = [
-        f'  Data quality — {symbol} {interval}:',
-        f'    bars: {len(candles)}   OHLC repairs: {repair_report.bars_repaired}   '
-        f'segments: {len(segments)}   using: {using}',
-    ]
+    detail = f'    bars: {len(candles)}   OHLC repairs: {repair_report.bars_repaired}'
+    if segments is not None:
+        using = ', '.join(_span(s) for s in segments_to_run)
+        detail += (f'   segments: {len(segments)} (max_gap_intervals={max_gap_intervals}, '
+                   f'data_source={data_source})   using: {using}')
 
-    discarded = [s for s in segments if s not in segments_to_run]
-    for s in discarded:
-        lines.append(f'    discarded: {_span(s)}')
+    lines = [f'  Data quality — {symbol} {interval}:', detail]
+
+    if offending:
+        lines.append(f'    non-positive bars: {len(offending)} (allowed)')
+
+    if segments is not None:
+        discarded = [s for s in segments if s not in segments_to_run]
+        for s in discarded:
+            lines.append(f'    discarded: {_span(s)}')
 
     return '\n'.join(lines)
+
+def _segment_label(symbol, seg_num, segments_to_run):
+    """
+    Per-segment output-filename/chart-title disambiguation (extracted out of
+    main() per the reviewer's "cannot verify" note on task-guards-findings-r1.md
+    — it lived inline in main(), which nothing may invoke, so nothing tested
+    it). The common case — exactly one segment being run, true for `--segment
+    longest` (the default) whenever the series has no gap, e.g. today's
+    BTCUSDT — must stay byte-identical to the bare `symbol`; only `--segment
+    all` on a series with more than one segment gets the `_segN` suffix, so two
+    segments' output files never collide.
+    """
+    return symbol if len(segments_to_run) == 1 else f'{symbol}_seg{seg_num}'
+
+def _segment_signal_counts(signals, seg_candle_time_idx):
+    """
+    (in_segment, out_of_segment) counts of `signals` against one segment's
+    candle-time index (task-guards-findings-r1.md I4).
+
+    run_single_position/run_multi_position already drop any signal whose time
+    isn't in `candle_time_idx` (`start_idx is None: continue` /
+    `signal_at.get(...)`) — correctly, but silently: a reader comparing the
+    printed whole-series signal count against a much smaller trade count would
+    blame the strategy for what is actually signals landing outside the
+    segment being run (e.g. BTC 4h under `--segment longest` printing `Signals:
+    542` beside `Candles: 13000` when ~240 of those signals are in the
+    discarded span). Counted here so main()'s `Signals:` line can say so
+    explicitly, the same way `_data_quality_block`'s `discarded:` line already
+    does for candles.
+    """
+    out_of_segment = sum(1 for s in signals if s['time'] not in seg_candle_time_idx)
+    return len(signals) - out_of_segment, out_of_segment
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # CHARTING
@@ -924,6 +999,13 @@ def main():
                         help="G2 (EXECUTION_MODEL.md §4): 'longest' (default) runs only the longest "
                              "contiguous bar segment and reports every discarded span; 'all' runs "
                              "every segment separately. Never runs across a gap.")
+    parser.add_argument('--max-gap-intervals', type=int, default=None, dest='max_gap_intervals',
+                        help="G2 (EXECUTION_MODEL.md §4, task-guards-findings-r1.md C1): explicit "
+                             "override for the gap tolerance segment_series splits on, in units of "
+                             "the interval's own bar duration. Always wins over the data-source-aware "
+                             "default. Unset (default): resolved from --data-source and the interval "
+                             "— 3 for venue at any interval (unchanged), 5 for proxy at 1d (covers a "
+                             "Good-Friday-class closure) — see dataguards.resolve_max_gap_intervals.")
     args = parser.parse_args()
     symbol = args.symbol
 
@@ -955,7 +1037,7 @@ def main():
 
         signals = load_signals(sig_path)
         # G3 then G1 (EXECUTION_MODEL.md §4) — see _load_and_guard_candles.
-        candles, repair_report, _offending = _load_and_guard_candles(
+        candles, repair_report, offending = _load_and_guard_candles(
             candle_path, symbol, interval, args.allow_nonpositive)
 
         # Resolved once per (symbol, interval) — EXECUTION_MODEL.md §3 / task-4-brief.md
@@ -964,15 +1046,23 @@ def main():
         listing = registry.lookup(symbol, args.data_source)
 
         # G2 (EXECUTION_MODEL.md §4) — split wherever the bar-to-bar gap exceeds
-        # MAX_GAP_INTERVALS x the interval's own duration; BTC/ETH/SOL/ARB at 4h
-        # each carry one such hole ending at one venue boundary. Never compute
-        # across it: --segment longest (default) runs only the longest
-        # contiguous segment, --segment all runs every segment separately.
-        segments = dataguards.segment_series(candles, interval)
+        # the resolved tolerance x the interval's own duration; BTC/ETH/SOL/ARB
+        # at 4h each carry one such hole ending at one venue boundary. Never
+        # compute across it: --segment longest (default) runs only the longest
+        # contiguous segment, --segment all runs every segment separately. The
+        # tolerance is resolved once here (task-guards-findings-r1.md C1) so the
+        # exact same value is both used and printed below — never assumed.
+        resolved_max_gap = dataguards.resolve_max_gap_intervals(
+            args.max_gap_intervals, args.data_source, interval)
+        segments = dataguards.segment_series(
+            candles, interval, max_gap_intervals=resolved_max_gap, data_source=args.data_source)
         segments_to_run = _select_segments(segments, args.segment)
 
         print()
-        print(_data_quality_block(symbol, interval, candles, repair_report, segments, segments_to_run))
+        print(_data_quality_block(
+            symbol, interval, candles, repair_report, offending,
+            segments=segments, segments_to_run=segments_to_run,
+            max_gap_intervals=resolved_max_gap, data_source=args.data_source))
 
         # Signal distribution — whole series, not segment-specific: this is a
         # signal-TYPE histogram, not a candle-continuity concern, so it is
@@ -996,14 +1086,22 @@ def main():
             # when more than one segment is being run in this pass (--segment
             # all on a series that actually has a gap). The common case —
             # exactly one segment, covering everything — keeps every filename
-            # byte-identical to before this guard existed.
-            symbol_label = symbol if len(segments_to_run) == 1 else f'{symbol}_seg{seg_num}'
+            # byte-identical to before this guard existed. See _segment_label.
+            symbol_label = _segment_label(symbol, seg_num, segments_to_run)
             seg_candles = candles[seg.start_idx:seg.end_idx + 1]
             seg_candle_time_idx = {c['time']: i for i, c in enumerate(seg_candles)}
 
+            # Out-of-segment signals are dropped silently downstream
+            # (candle_time_idx.get(...) is None -> continue) — counted and
+            # printed explicitly here so a reader doesn't mistake a signal
+            # count that includes the discarded span's signals for the number
+            # of trades this segment could possibly produce
+            # (task-guards-findings-r1.md I4).
+            _in_segment, out_of_segment = _segment_signal_counts(signals, seg_candle_time_idx)
+
             print(f'\n{"#"*80}')
             print(f'  {_symbol_interval_title(symbol_label, interval)} Strategy')
-            print(f'  Signals: {len(signals)} | Candles: {len(seg_candles)}')
+            print(f'  Signals: {len(signals)} ({out_of_segment} out-of-segment, dropped) | Candles: {len(seg_candles)}')
             print(f'  Data range: {seg_candles[0]["time"].strftime("%Y-%m-%d")} to {seg_candles[-1]["time"].strftime("%Y-%m-%d")}')
             print(f'{"#"*80}')
 

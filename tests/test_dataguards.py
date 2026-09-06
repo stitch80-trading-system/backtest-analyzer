@@ -17,6 +17,7 @@ from dataguards import (
     check_positive_prices,
     longest_segment,
     repair_ohlc,
+    resolve_max_gap_intervals,
     segment_series,
 )
 from costs import UnknownInterval
@@ -192,6 +193,145 @@ def test_segment_series_unknown_interval_raises():
 def test_segment_series_empty_candles_raises_value_error():
     with pytest.raises(ValueError):
         segment_series([], '4h')
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# G2 — resolve_max_gap_intervals / data_source-aware defaults at 1d
+# (task-guards-findings-r1.md C1: a single universal 3-interval (72h) tolerance
+# applied to calendar-gapped daily data fragments a real series on every routine
+# holiday closure and reports it as one innocuous `discarded:` line. `1d` had
+# zero G2 test coverage before this round.)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_resolve_max_gap_intervals_defaults_to_3_for_venue_at_any_interval():
+    assert resolve_max_gap_intervals(None, 'venue', '1d') == 3
+    assert resolve_max_gap_intervals(None, 'venue', '4h') == 3
+
+
+def test_resolve_max_gap_intervals_defaults_to_5_for_proxy_at_1d():
+    assert resolve_max_gap_intervals(None, 'proxy', '1d') == 5
+
+
+def test_resolve_max_gap_intervals_defaults_to_3_for_proxy_at_other_intervals():
+    """Only proxy+1d gets the widened default — no evidence yet motivates
+    widening any other (data_source, interval) pair."""
+    assert resolve_max_gap_intervals(None, 'proxy', '4h') == 3
+
+
+def test_resolve_max_gap_intervals_explicit_value_always_wins_over_either_default():
+    assert resolve_max_gap_intervals(7, 'proxy', '1d') == 7
+    assert resolve_max_gap_intervals(1, 'venue', '4h') == 1
+    assert resolve_max_gap_intervals(0, 'venue', '4h') == 0
+
+
+def _daily_gap_candles(start, gap_hours):
+    """Two 1d bars, `gap_hours` apart, otherwise clean."""
+    return [bar(start, 100, 101, 99, 100), bar(start + timedelta(hours=gap_hours), 100, 101, 99, 100)]
+
+
+def test_weekend_gap_at_1d_does_not_split_under_either_default():
+    """A Fri->Mon weekend is exactly 72h. Within tolerance either way: the venue
+    default (3x24=72h, unchanged) doesn't split because the operator is `>` not
+    `>=`, and the wider proxy default (120h) clears it with room to spare."""
+    friday = datetime(2024, 1, 5)
+    candles = _daily_gap_candles(friday, gap_hours=72)
+
+    for data_source in ('venue', 'proxy'):
+        segments = segment_series(candles, '1d', data_source=data_source)
+        assert len(segments) == 1
+
+
+def test_good_friday_96h_gap_does_not_split_under_proxy_default():
+    """The literal C1 fix: a Thu-close -> Mon-open closure (96h, e.g. Good
+    Friday) must NOT fragment a real proxy daily series. 96h <= 120h (5x24)."""
+    thursday = datetime(2024, 3, 28)
+    candles = _daily_gap_candles(thursday, gap_hours=96)
+
+    segments = segment_series(candles, '1d', data_source='proxy')
+
+    assert len(segments) == 1
+
+
+def test_same_96h_gap_does_split_under_venue_default():
+    """Same gap, venue default: 96h > 72h (3x24), so it DOES split — pins the
+    contrast that motivates data_source-awareness in the first place. This does
+    not claim real venue (24/7) series have such gaps; it pins the boundary."""
+    thursday = datetime(2024, 3, 28)
+    candles = _daily_gap_candles(thursday, gap_hours=96)
+
+    segments = segment_series(candles, '1d', data_source='venue')
+
+    assert len(segments) == 2
+
+
+def test_genuine_multiweek_hole_splits_under_both_defaults():
+    start = datetime(2024, 1, 1)
+    candles = _daily_gap_candles(start, gap_hours=24 * 21)  # 3 weeks
+
+    for data_source in ('venue', 'proxy'):
+        segments = segment_series(candles, '1d', data_source=data_source)
+        assert len(segments) == 2
+
+
+def test_proxy_1d_boundary_at_exactly_120h_does_not_split():
+    """Pins the boundary the same way the existing 4h tests do: exactly the
+    resolved tolerance (5x24=120h) stays within it."""
+    start = datetime(2024, 1, 1)
+    candles = _daily_gap_candles(start, gap_hours=120)
+
+    segments = segment_series(candles, '1d', data_source='proxy')
+
+    assert len(segments) == 1
+
+
+def test_proxy_1d_boundary_one_interval_more_does_split():
+    """The same setup one whole interval (24h) past the boundary — 144h — splits."""
+    start = datetime(2024, 1, 1)
+    candles = _daily_gap_candles(start, gap_hours=144)
+
+    segments = segment_series(candles, '1d', data_source='proxy')
+
+    assert len(segments) == 2
+
+
+def test_explicit_max_gap_intervals_overrides_the_proxy_default():
+    """96h would NOT split under the proxy default (96 <= 120) — an explicit,
+    tighter override forces the split anyway, confirming it always wins."""
+    start = datetime(2024, 1, 1)
+    candles = _daily_gap_candles(start, gap_hours=96)
+
+    segments = segment_series(candles, '1d', max_gap_intervals=2, data_source='proxy')
+
+    assert len(segments) == 2
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# G2 — chronological-order precondition (task-guards-findings-r1.md M3)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_segment_series_raises_value_error_on_duplicate_timestamp():
+    t0 = datetime(2024, 1, 1)
+    candles = [bar(t0, 1, 2, 0.5, 1), bar(t0, 1, 2, 0.5, 1)]  # same timestamp twice
+
+    with pytest.raises(ValueError):
+        segment_series(candles, '4h')
+
+
+def test_segment_series_raises_value_error_on_out_of_order_timestamps():
+    t0 = datetime(2024, 1, 1, 4)
+    t1 = datetime(2024, 1, 1, 0)  # earlier than t0
+    candles = [bar(t0, 1, 2, 0.5, 1), bar(t1, 1, 2, 0.5, 1)]
+
+    with pytest.raises(ValueError):
+        segment_series(candles, '4h')
+
+
+def test_segment_series_still_works_on_properly_sorted_input():
+    """Regression guard: the monotonicity check must not false-positive on the
+    ordinary, already-sorted case every other G2 test relies on."""
+    candles = _candles_from(datetime(2024, 1, 1), 5)
+    segments = segment_series(candles, '4h')
+    assert len(segments) == 1
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
