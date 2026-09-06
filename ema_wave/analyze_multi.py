@@ -29,7 +29,18 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from analyze import (
     INITIAL_DEPOSIT, RISK_PCT, FALLBACK_SL_PCT, VARIANTS,
-    parse_float, parse_time, load_signals, load_candles,
+    parse_float, parse_time, load_signals,
+    # load_candles is unused directly in this file's own main() below (which
+    # calls _load_and_guard_candles instead, task 6.G) but stays imported here
+    # because analyze_adx_compare.py does `from analyze_multi import
+    # (..., load_candles, ...)`, relying on this file re-exporting it. Removing
+    # it would be exactly the kind of signature/import drift task 6.4's
+    # re-review checked analyze_adx_compare.py for.
+    load_candles,
+    # G3 then G1 (EXECUTION_MODEL.md §4) on the shared load_candles, so this
+    # file gets the same guard behaviour as analyze.py's main() without
+    # reimplementing repair_ohlc/check_positive_prices itself.
+    _load_and_guard_candles,
     calc_position_size, _is_breakeven,
     run_single_position, run_multi_position, run_variant,
     # compute_stats is also analyze.py's, not a local copy: the old local version
@@ -52,6 +63,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--symbols', nargs='*',
                         default=['SP500', 'GOLD', 'EUR', 'NVDA', 'AAPL', 'TSLA', 'CL', 'XYZ100'])
+    parser.add_argument('--allow-nonpositive', action='store_true', dest='allow_nonpositive',
+                        help="G1 (EXECUTION_MODEL.md §4): proceed past a non-positive open/high/low/"
+                             "close bar instead of raising dataguards.NonPositivePrice. Off by "
+                             "default. CL's default-symbols run includes its April 2020 WTI "
+                             "settlement (close -37.63), so this flag is what lets --symbols CL "
+                             "(and the default list, which contains it) run at all.")
     args = parser.parse_args()
 
     base_dir = Path(__file__).parent
@@ -79,8 +96,22 @@ def main():
             continue
 
         signals = load_signals(sig_path)
-        candles = load_candles(candle_path)
+        # G3 then G1 (EXECUTION_MODEL.md §4) — same guard behaviour as
+        # analyze.py's main(), via the shared helper (see the import comment
+        # above). G2 (segmentation) is not wired in here: the gap evidence
+        # (task-guards-brief.md) is specific to the venue 4h series analyze.py
+        # handles, not this file's Yahoo/Tier-B 1d instruments.
+        candles, repair_report, _offending = _load_and_guard_candles(
+            candle_path, symbol, interval, args.allow_nonpositive)
         candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
+
+        # G3's repair count is reported per series (EXECUTION_MODEL.md §4)
+        # whenever it's non-zero — the engine's ATR was computed from the
+        # unrepaired bounds, which is not undoable here.
+        if repair_report.bars_repaired:
+            print(f'  NOTE: {symbol}: {repair_report.bars_repaired}/{repair_report.bars_checked} bars '
+                  f'had OHLC bounds repaired (low/high widened to contain open/close) — '
+                  f'see EXECUTION_MODEL.md §4.')
 
         if not signals:
             print(f'  Skipping {symbol}: no signals')

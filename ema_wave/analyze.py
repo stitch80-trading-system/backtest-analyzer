@@ -38,6 +38,7 @@ import matplotlib.ticker as mticker
 from execution import MIN_STOP_FRAC, is_usable_stop, resolve_bar_exit
 from costs import fee_cost, funding_cost
 import registry
+import dataguards
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # CONFIGURATION
@@ -144,6 +145,47 @@ def _require_data_files(sig_path, candle_path, symbol, interval):
         raise FileNotFoundError(f'{symbol} {interval}: missing signals file {sig_path}')
     if not candle_path.exists():
         raise FileNotFoundError(f'{symbol} {interval}: missing candles file {candle_path}')
+
+def _load_and_guard_candles(candle_path, symbol, interval, allow_nonpositive):
+    """
+    Load a candles CSV and run G3 then G1 on it (EXECUTION_MODEL.md §4's wiring:
+    repair the OHLC bounds first, then check positivity on the repaired data —
+    repairing after checking would let a violating bar escape the positivity
+    check). G2 (segment_series) is deliberately not run here: it needs the
+    interval's bar duration and produces a list of Segments to choose among, so
+    main() applies it once it also has `args.segment` in hand — see
+    _select_segments.
+
+    A new function rather than teaching this to load_candles itself: load_candles
+    is also imported directly, unguarded, by analyze_adx_compare.py (not part of
+    this dispatch's scope), and changing its signature would be exactly the kind
+    of signature drift task-4's re-review explicitly checked analyze_adx_compare.py
+    for and expects not to see. analyze_multi.py's main() has been recomposed to
+    call this function instead, so it shares the same guard behaviour without
+    reimplementing it.
+
+    Returns (candles, repair_report, offending) — `offending` is only non-empty
+    when allow_nonpositive=True and the series actually contains a non-positive
+    bar (check_positive_prices raises dataguards.NonPositivePrice otherwise).
+    """
+    candles = load_candles(candle_path)
+    repair_report = dataguards.repair_ohlc(candles)
+    offending = dataguards.check_positive_prices(candles, symbol, interval, allow=allow_nonpositive)
+    return candles, repair_report, offending
+
+def _select_segments(segments, mode):
+    """
+    G2 segment selection (EXECUTION_MODEL.md §4): mode='longest' (the default)
+    runs only the longest contiguous segment; mode='all' runs every segment
+    separately. Never returns something that would let a caller compute across
+    a gap — 'longest' always hands back exactly one Segment, 'all' hands back
+    every Segment found, but each is still run on its own.
+    """
+    if mode == 'longest':
+        return [dataguards.longest_segment(segments)]
+    if mode == 'all':
+        return list(segments)
+    raise ValueError(f'unknown --segment mode {mode!r} (expected "longest" or "all")')
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # POSITION SIZING
@@ -743,6 +785,35 @@ def _cost_table_header():
     """
     return f'  {"Variant":<14} {"TotalFees$":>12} {"NetFunding$":>14} {"CostsModelled":>14}'
 
+def _data_quality_block(symbol, interval, candles, repair_report, segments, segments_to_run):
+    """
+    The per-series data-quality block (EXECUTION_MODEL.md §4, task-guards-brief.md),
+    printed before the variant tables for every (symbol, interval) run —
+    unconditionally, clean or not: "a clean series still prints the block —
+    silence is not evidence of cleanliness." Reports G3's repair count, G2's
+    total segment count, which segment(s) are about to run (`segments_to_run`),
+    and — whenever a segment is being discarded — its bar count and time range.
+
+    `candles` is the full (repaired, positivity-checked, but NOT yet sliced to a
+    segment) series, so `bars` here is the whole series' length, not any one
+    segment's — segments_to_run's own `bars` fields cover the latter.
+    """
+    def _span(seg):
+        return f'{seg.start_time.strftime("%Y-%m-%d")} -> {seg.end_time.strftime("%Y-%m-%d")} ({seg.bars} bars)'
+
+    using = ', '.join(_span(s) for s in segments_to_run)
+    lines = [
+        f'  Data quality — {symbol} {interval}:',
+        f'    bars: {len(candles)}   OHLC repairs: {repair_report.bars_repaired}   '
+        f'segments: {len(segments)}   using: {using}',
+    ]
+
+    discarded = [s for s in segments if s not in segments_to_run]
+    for s in discarded:
+        lines.append(f'    discarded: {_span(s)}')
+
+    return '\n'.join(lines)
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # CHARTING
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -844,6 +915,15 @@ def main():
                              "matching analyze_multi.py's naming — see _resolve_data_paths).")
     parser.add_argument('--data-source', default='venue', dest='data_source', choices=['venue', 'proxy'],
                         help="registry.lookup data_source for --symbol (default: venue).")
+    parser.add_argument('--allow-nonpositive', action='store_true', dest='allow_nonpositive',
+                        help="G1 (EXECUTION_MODEL.md §4): proceed past a non-positive open/high/low/"
+                             "close bar instead of raising dataguards.NonPositivePrice. Off by "
+                             "default — for someone who has read that paragraph and wants to run a "
+                             "series like CL's April 2020 WTI settlement deliberately.")
+    parser.add_argument('--segment', default='longest', choices=['longest', 'all'],
+                        help="G2 (EXECUTION_MODEL.md §4): 'longest' (default) runs only the longest "
+                             "contiguous bar segment and reports every discarded span; 'all' runs "
+                             "every segment separately. Never runs across a gap.")
     args = parser.parse_args()
     symbol = args.symbol
 
@@ -874,21 +954,29 @@ def main():
         _require_data_files(sig_path, candle_path, symbol, interval)
 
         signals = load_signals(sig_path)
-        candles = load_candles(candle_path)
-        candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
+        # G3 then G1 (EXECUTION_MODEL.md §4) — see _load_and_guard_candles.
+        candles, repair_report, _offending = _load_and_guard_candles(
+            candle_path, symbol, interval, args.allow_nonpositive)
 
         # Resolved once per (symbol, interval) — EXECUTION_MODEL.md §3 / task-4-brief.md
         # §3. A symbol absent from the registry is a hard error (registry.UnknownListing),
         # never a default.
         listing = registry.lookup(symbol, args.data_source)
 
-        print(f'\n{"#"*80}')
-        print(f'  {_symbol_interval_title(symbol, interval)} Strategy')
-        print(f'  Signals: {len(signals)} | Candles: {len(candles)}')
-        print(f'  Data range: {candles[0]["time"].strftime("%Y-%m-%d")} to {candles[-1]["time"].strftime("%Y-%m-%d")}')
-        print(f'{"#"*80}')
+        # G2 (EXECUTION_MODEL.md §4) — split wherever the bar-to-bar gap exceeds
+        # MAX_GAP_INTERVALS x the interval's own duration; BTC/ETH/SOL/ARB at 4h
+        # each carry one such hole ending at one venue boundary. Never compute
+        # across it: --segment longest (default) runs only the longest
+        # contiguous segment, --segment all runs every segment separately.
+        segments = dataguards.segment_series(candles, interval)
+        segments_to_run = _select_segments(segments, args.segment)
 
-        # Signal distribution
+        print()
+        print(_data_quality_block(symbol, interval, candles, repair_report, segments, segments_to_run))
+
+        # Signal distribution — whole series, not segment-specific: this is a
+        # signal-TYPE histogram, not a candle-continuity concern, so it is
+        # printed/plotted once per (symbol, interval) rather than per segment.
         buy_count = sum(1 for s in signals if s['signal'] == 'BUY')
         sell_count = sum(1 for s in signals if s['signal'] == 'SELL')
         print(f'\n  Signal breakdown: {buy_count} BUY / {sell_count} SELL')
@@ -903,93 +991,109 @@ def main():
         # Plot signal distribution
         plot_signal_distribution(signals, interval, chart_dir, symbol)
 
-        all_results = {}
-        all_stats = []
-        skipped_by_variant = {}
+        for seg_num, seg in enumerate(segments_to_run, start=1):
+            # symbol_label disambiguates output filenames and chart titles ONLY
+            # when more than one segment is being run in this pass (--segment
+            # all on a series that actually has a gap). The common case —
+            # exactly one segment, covering everything — keeps every filename
+            # byte-identical to before this guard existed.
+            symbol_label = symbol if len(segments_to_run) == 1 else f'{symbol}_seg{seg_num}'
+            seg_candles = candles[seg.start_idx:seg.end_idx + 1]
+            seg_candle_time_idx = {c['time']: i for i, c in enumerate(seg_candles)}
 
-        for vname in VARIANTS:
-            trades, skipped_unusable_stop = run_variant(vname, interval, signals, candles, candle_time_idx, listing)
-            all_results[vname] = trades
-            skipped_by_variant[vname] = skipped_unusable_stop
+            print(f'\n{"#"*80}')
+            print(f'  {_symbol_interval_title(symbol_label, interval)} Strategy')
+            print(f'  Signals: {len(signals)} | Candles: {len(seg_candles)}')
+            print(f'  Data range: {seg_candles[0]["time"].strftime("%Y-%m-%d")} to {seg_candles[-1]["time"].strftime("%Y-%m-%d")}')
+            print(f'{"#"*80}')
 
-            write_trades_csv(trades, base_dir / _results_filename(symbol, vname, interval))
-            write_equity_csv(trades, base_dir / _equity_filename(symbol, vname, interval))
+            all_results = {}
+            all_stats = []
+            skipped_by_variant = {}
 
-            stats = compute_stats(trades, f'{vname} ({VARIANTS[vname]["label"]})', listing.costs_modelled)
-            all_stats.append((vname, stats))
+            for vname in VARIANTS:
+                trades, skipped_unusable_stop = run_variant(vname, interval, signals, seg_candles, seg_candle_time_idx, listing)
+                all_results[vname] = trades
+                skipped_by_variant[vname] = skipped_unusable_stop
 
-        # Print summary table
-        print(f'\n  {"Variant":<14} {"Trades":>7} {"Win%":>7} {"Final Eq":>14} {"Return%":>9} '
-              f'{"PF":>6} {"MaxDD$":>12} {"MaxDD%":>8} {"SL-Out":>7} {"BE":>4} {"Opp":>5}')
-        print(f'  {"─"*100}')
-        for vname, s in all_stats:
-            if s is None:
-                continue
-            print(f'  {vname:<14} {s["total"]:>7} {s["win_rate"]:>6.1f}% '
-                  f'${s["final_equity"]:>12,.0f} {s["return_pct"]:>8.1f}% '
-                  f'{s["profit_factor"]:>6.2f} ${s["max_dd"]:>10,.0f} {s["max_dd_pct"]:>7.1f}% '
-                  f'{s["stopped"]:>7} {s["be_stops"]:>4} {s["opposite"]:>5}')
+                write_trades_csv(trades, base_dir / _results_filename(symbol_label, vname, interval))
+                write_equity_csv(trades, base_dir / _equity_filename(symbol_label, vname, interval))
 
-        # Additional stats
-        print(f'\n  {"Variant":<14} {"AvgPnL$":>10} {"AvgPnL%":>8} {"AvgWin$":>10} {"AvgLoss$":>10}')
-        print(f'  {"─"*58}')
-        for vname, s in all_stats:
-            if s is None:
-                continue
-            print(f'  {vname:<14} {s["avg_pnl"]:>10,.0f} {s["avg_pnl_pct"]:>7.2f}% '
-                  f'{s["avg_win"]:>10,.0f} {s["avg_loss"]:>10,.0f}')
+                stats = compute_stats(trades, f'{vname} ({VARIANTS[vname]["label"]})', listing.costs_modelled)
+                all_stats.append((vname, stats))
 
-        # Costs (EXECUTION_MODEL.md §2). `pnl` above is already net of these — this
-        # table exists so the fee/funding drag is separately visible, not to be
-        # subtracted again. NetFunding$ is a SIGNED NET, not a total (task-4-
-        # findings-r1.md M4) — see _cost_table_header.
-        print(f'\n{_cost_table_header()}')
-        print(f'  {"─"*58}')
-        for vname, s in all_stats:
-            if s is None:
-                continue
-            print(f'  {vname:<14} {s["total_fees"]:>12,.2f} {s["total_funding"]:>14,.2f} '
-                  f'{str(s["costs_modelled"]):>14}')
-        if not listing.costs_modelled:
-            print(f'\n  NOTE: {symbol} / data_source={args.data_source} does not model costs '
-                  f'(Tier B) — the P&L above is gross, NOT after-cost.')
+            # Print summary table
+            print(f'\n  {"Variant":<14} {"Trades":>7} {"Win%":>7} {"Final Eq":>14} {"Return%":>9} '
+                  f'{"PF":>6} {"MaxDD$":>12} {"MaxDD%":>8} {"SL-Out":>7} {"BE":>4} {"Opp":>5}')
+            print(f'  {"─"*100}')
+            for vname, s in all_stats:
+                if s is None:
+                    continue
+                print(f'  {vname:<14} {s["total"]:>7} {s["win_rate"]:>6.1f}% '
+                      f'${s["final_equity"]:>12,.0f} {s["return_pct"]:>8.1f}% '
+                      f'{s["profit_factor"]:>6.2f} ${s["max_dd"]:>10,.0f} {s["max_dd_pct"]:>7.1f}% '
+                      f'{s["stopped"]:>7} {s["be_stops"]:>4} {s["opposite"]:>5}')
 
-        # Trades rejected for an unusable stop (EXECUTION_MODEL.md §1) — never
-        # silently resized, so the cost of rejecting them must be visible here.
-        print()
-        for vname in VARIANTS:
-            print(f'  {vname}: skipped (unusable stop): {skipped_by_variant[vname]}')
+            # Additional stats
+            print(f'\n  {"Variant":<14} {"AvgPnL$":>10} {"AvgPnL%":>8} {"AvgWin$":>10} {"AvgLoss$":>10}')
+            print(f'  {"─"*58}')
+            for vname, s in all_stats:
+                if s is None:
+                    continue
+                print(f'  {vname:<14} {s["avg_pnl"]:>10,.0f} {s["avg_pnl_pct"]:>7.2f}% '
+                      f'{s["avg_win"]:>10,.0f} {s["avg_loss"]:>10,.0f}')
 
-        # Plot all variants
-        plot_equity_curves(all_results, interval, chart_dir, symbol)
+            # Costs (EXECUTION_MODEL.md §2). `pnl` above is already net of these — this
+            # table exists so the fee/funding drag is separately visible, not to be
+            # subtracted again. NetFunding$ is a SIGNED NET, not a total (task-4-
+            # findings-r1.md M4) — see _cost_table_header.
+            print(f'\n{_cost_table_header()}')
+            print(f'  {"─"*58}')
+            for vname, s in all_stats:
+                if s is None:
+                    continue
+                print(f'  {vname:<14} {s["total_fees"]:>12,.2f} {s["total_funding"]:>14,.2f} '
+                      f'{str(s["costs_modelled"]):>14}')
+            if not listing.costs_modelled:
+                print(f'\n  NOTE: {symbol} / data_source={args.data_source} does not model costs '
+                      f'(Tier B) — the P&L above is gross, NOT after-cost.')
 
-        # Equity curves by start year for each variant
-        data_start = signals[0]['time'].year
-        data_end = signals[-1]['time'].year
-        start_years = list(range(data_start, data_end + 1))
+            # Trades rejected for an unusable stop (EXECUTION_MODEL.md §1) — never
+            # silently resized, so the cost of rejecting them must be visible here.
+            print()
+            for vname in VARIANTS:
+                print(f'  {vname}: skipped (unusable stop): {skipped_by_variant[vname]}')
 
-        for vname in VARIANTS:
-            trades_by_start = {}
-            for sy in start_years:
-                trades = run_from_start_year(vname, interval, signals, candles, candle_time_idx, sy, listing)
-                if trades:
-                    trades_by_start[sy] = trades
-                    write_equity_csv(trades, base_dir / _equity_filename(symbol, vname, interval, start_year=sy))
+            # Plot all variants
+            plot_equity_curves(all_results, interval, chart_dir, symbol_label)
 
-            if trades_by_start:
-                plot_equity_start_points(trades_by_start, vname, interval, chart_dir, symbol)
+            # Equity curves by start year for each variant
+            data_start = signals[0]['time'].year
+            data_end = signals[-1]['time'].year
+            start_years = list(range(data_start, data_end + 1))
 
-            # Print start-year summary table
-            print(f'\n  {vname} — Start Year Analysis:')
-            print(f'  {"Start":<7} {"Trades":>7} {"Final Eq":>14} {"Return%":>9} {"MaxDD%":>8} {"PF":>6}')
-            print(f'  {"─"*55}')
-            for sy in start_years:
-                if sy in trades_by_start:
-                    t = trades_by_start[sy]
-                    st = compute_stats(t, '', listing.costs_modelled)
-                    if st:
-                        print(f'  {sy:<7} {st["total"]:>7} ${st["final_equity"]:>12,.0f} '
-                              f'{st["return_pct"]:>8.1f}% {st["max_dd_pct"]:>7.1f}% {st["profit_factor"]:>6.2f}')
+            for vname in VARIANTS:
+                trades_by_start = {}
+                for sy in start_years:
+                    trades = run_from_start_year(vname, interval, signals, seg_candles, seg_candle_time_idx, sy, listing)
+                    if trades:
+                        trades_by_start[sy] = trades
+                        write_equity_csv(trades, base_dir / _equity_filename(symbol_label, vname, interval, start_year=sy))
+
+                if trades_by_start:
+                    plot_equity_start_points(trades_by_start, vname, interval, chart_dir, symbol_label)
+
+                # Print start-year summary table
+                print(f'\n  {vname} — Start Year Analysis:')
+                print(f'  {"Start":<7} {"Trades":>7} {"Final Eq":>14} {"Return%":>9} {"MaxDD%":>8} {"PF":>6}')
+                print(f'  {"─"*55}')
+                for sy in start_years:
+                    if sy in trades_by_start:
+                        t = trades_by_start[sy]
+                        st = compute_stats(t, '', listing.costs_modelled)
+                        if st:
+                            print(f'  {sy:<7} {st["total"]:>7} ${st["final_equity"]:>12,.0f} '
+                                  f'{st["return_pct"]:>8.1f}% {st["max_dd_pct"]:>7.1f}% {st["profit_factor"]:>6.2f}')
 
     print(f'\n{"="*80}')
     print(f'  All results saved to: {base_dir}')

@@ -11,23 +11,29 @@ main() must not be invoked; every helper below is callable (and, for the
 plot_* functions, fully runnable against a tmp_path chart_dir) without it.
 """
 
+from datetime import datetime, timedelta
+
 import pytest
 
-from conftest import signal
+from conftest import bar, signal
 
 from analyze import (
     INITIAL_DEPOSIT,
     _cost_table_header,
+    _data_quality_block,
     _equity_filename,
+    _load_and_guard_candles,
     _require_data_files,
     _resolve_data_paths,
     _results_filename,
+    _select_segments,
     _symbol_banner,
     _symbol_interval_title,
     plot_equity_curves,
     plot_equity_start_points,
     plot_signal_distribution,
 )
+from dataguards import NonPositivePrice, RepairReport, Segment, segment_series
 
 
 def _point(time, equity):
@@ -204,3 +210,191 @@ def test_plot_functions_two_symbols_write_different_files(tmp_path):
 
     assert (tmp_path / 'signal_distribution_BTCUSDT_4h.png').exists()
     assert (tmp_path / 'signal_distribution_ETHUSDT_4h.png').exists()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# _load_and_guard_candles (task 6.G — G3 then G1 wired around load_candles)
+# ═══════════════════════════════════════════════════════════════════════════════
+# A new function rather than a change to load_candles's own signature: load_candles
+# is also imported, unguarded, by analyze_adx_compare.py (out of task 6.G's scope),
+# and task 6.4's re-review explicitly checked that file for signature drift.
+
+def _write_candles_csv(path, rows):
+    """rows: iterable of (time_str, open, high, low, close)."""
+    lines = ['open_time,open,high,low,close']
+    lines += [f'{t},{o},{h},{l},{c}' for t, o, h, l, c in rows]
+    path.write_text('\n'.join(lines) + '\n')
+
+
+def test_load_and_guard_candles_clean_series_passes_through_unchanged(tmp_path):
+    candle_path = tmp_path / 'candles_4h.csv'
+    _write_candles_csv(candle_path, [
+        ('2024-01-01 00:00:00', 10, 11, 9, 10.5),
+        ('2024-01-01 04:00:00', 10.5, 12, 10, 11),
+    ])
+
+    candles, repair_report, offending = _load_and_guard_candles(candle_path, 'BTCUSDT', '4h', False)
+
+    assert len(candles) == 2
+    assert repair_report.bars_checked == 2
+    assert repair_report.bars_repaired == 0
+    assert offending == []
+
+
+def test_load_and_guard_candles_repairs_ohlc_bounds_violation(tmp_path):
+    candle_path = tmp_path / 'candles_1d.csv'
+    _write_candles_csv(candle_path, [
+        ('2024-01-01 00:00:00', 10, 12, 9, 15),  # close=15 > high=12
+    ])
+
+    candles, repair_report, offending = _load_and_guard_candles(candle_path, 'JPY', '1d', False)
+
+    assert candles[0]['high'] == 15  # widened
+    assert repair_report.bars_repaired == 1
+    assert offending == []  # still all-positive, G1 passes
+
+
+def test_load_and_guard_candles_raises_nonpositive_naming_symbol_and_interval(tmp_path):
+    candle_path = tmp_path / 'candles_1d.csv'
+    _write_candles_csv(candle_path, [
+        ('2020-04-20 00:00:00', 17.85, 25.5, -14.0, -37.63),
+    ])
+
+    with pytest.raises(NonPositivePrice) as exc_info:
+        _load_and_guard_candles(candle_path, 'CL', '1d', False)
+
+    assert 'CL' in str(exc_info.value)
+    assert '1d' in str(exc_info.value)
+
+
+def test_load_and_guard_candles_allow_nonpositive_returns_offending_instead_of_raising(tmp_path):
+    candle_path = tmp_path / 'candles_1d.csv'
+    _write_candles_csv(candle_path, [
+        ('2020-04-20 00:00:00', 17.85, 25.5, -14.0, -37.63),
+    ])
+
+    candles, repair_report, offending = _load_and_guard_candles(candle_path, 'CL', '1d', True)
+
+    assert len(offending) == 1
+    assert offending[0]['close'] == -37.63
+
+
+def test_load_and_guard_candles_runs_repair_before_returning_even_when_allow_nonpositive(tmp_path):
+    """
+    Mutation check for the G3-then-G1 ordering: a bar that is BOTH non-positive
+    (close=-37.63, caught by G1) AND OHLC-bounds-invalid (low=-10 does not
+    contain close=-37.63, caught by G3) is fed in with low=-10. If repair_ohlc
+    ran (G3), the returned bar's low must have been widened to -37.63 (min of
+    low, open, close) by the time this function returns — observed here by
+    reading `candles[0]['low']` back after the call and finding it changed from
+    the -10 written to the CSV.
+    """
+    candle_path = tmp_path / 'candles_1d.csv'
+    _write_candles_csv(candle_path, [
+        ('2020-04-20 00:00:00', -14.0, 5.0, -10.0, -37.63),  # low=-10 doesn't bound close=-37.63
+    ])
+
+    candles, repair_report, offending = _load_and_guard_candles(candle_path, 'CL', '1d', True)
+
+    assert repair_report.bars_repaired == 1
+    assert candles[0]['low'] == -37.63  # widened by G3, not the -10 originally on disk
+    assert offending[0]['low'] == -37.63  # G1's snapshot is the post-repair bar (same dict)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# _select_segments (task 6.G — G2's CLI-facing selection)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _seg(start_idx, end_idx, bars):
+    t0 = datetime(2024, 1, 1)
+    return Segment(start_idx=start_idx, end_idx=end_idx,
+                    start_time=t0 + timedelta(hours=4 * start_idx),
+                    end_time=t0 + timedelta(hours=4 * end_idx), bars=bars)
+
+
+def test_select_segments_longest_mode_returns_only_the_biggest_one():
+    segments = [_seg(0, 2, 3), _seg(3, 11, 9)]
+    chosen = _select_segments(segments, 'longest')
+    assert chosen == [segments[1]]
+
+
+def test_select_segments_all_mode_returns_every_segment_in_order():
+    segments = [_seg(0, 2, 3), _seg(3, 11, 9)]
+    chosen = _select_segments(segments, 'all')
+    assert chosen == segments
+
+
+def test_select_segments_longest_mode_on_a_single_segment_returns_that_segment():
+    """The common, un-gapped case: segment_series already returns one Segment
+    covering everything, and 'longest' mode must not special-case it away."""
+    only = _seg(0, 9, 10)
+    chosen = _select_segments([only], 'longest')
+    assert chosen == [only]
+
+
+def test_select_segments_unknown_mode_raises_value_error():
+    with pytest.raises(ValueError):
+        _select_segments([_seg(0, 0, 1)], 'shortest')
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# _data_quality_block (task 6.G — printed once per (symbol, interval) in main())
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_data_quality_block_clean_series_matches_the_spec_format(tmp_path):
+    """Pins the exact format from task-guards-brief.md's G3 section:
+    '  Data quality — <symbol> <interval>:' then a 'bars: N   OHLC repairs: N
+    segments: N   using: <start> -> <end> (N bars)' line, with no discarded
+    line at all when nothing was discarded."""
+    candles = [bar(datetime(2024, 1, 1) + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(3)]
+    repair_report = RepairReport(bars_checked=3, bars_repaired=0, first_examples=[])
+    segments = segment_series(candles, '4h')
+
+    block = _data_quality_block('BTCUSDT', '4h', candles, repair_report, segments, segments)
+
+    assert block == (
+        '  Data quality — BTCUSDT 4h:\n'
+        '    bars: 3   OHLC repairs: 0   segments: 1   using: 2024-01-01 -> 2024-01-01 (3 bars)'
+    )
+
+
+def test_data_quality_block_reports_nonzero_repairs():
+    candles = [bar(datetime(2024, 1, 1) + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(3)]
+    repair_report = RepairReport(bars_checked=3, bars_repaired=2, first_examples=[])
+    segments = segment_series(candles, '4h')
+
+    block = _data_quality_block('JPY', '1d', candles, repair_report, segments, segments)
+
+    assert 'OHLC repairs: 2' in block
+
+
+def test_data_quality_block_lists_every_discarded_segment_with_span_and_bar_count():
+    t0 = datetime(2024, 1, 1)
+    first = [bar(t0 + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(3)]        # discarded
+    gap_start = first[-1]['time'] + timedelta(days=3)
+    second = [bar(gap_start + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(9)]  # chosen
+    candles = first + second
+    repair_report = RepairReport(bars_checked=len(candles), bars_repaired=0, first_examples=[])
+    segments = segment_series(candles, '4h')
+    assert len(segments) == 2  # sanity: the 3-day hole did split them
+
+    block = _data_quality_block('BTCUSDT', '4h', candles, repair_report, segments, [segments[1]])
+
+    assert 'segments: 2' in block
+    assert f'using: {segments[1].start_time.strftime("%Y-%m-%d")}' in block
+    discarded_line = f'    discarded: {segments[0].start_time.strftime("%Y-%m-%d")} -> {segments[0].end_time.strftime("%Y-%m-%d")} (3 bars)'
+    assert discarded_line in block
+
+
+def test_data_quality_block_all_segments_running_shows_no_discards():
+    t0 = datetime(2024, 1, 1)
+    first = [bar(t0 + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(3)]
+    gap_start = first[-1]['time'] + timedelta(days=3)
+    second = [bar(gap_start + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(9)]
+    candles = first + second
+    repair_report = RepairReport(bars_checked=len(candles), bars_repaired=0, first_examples=[])
+    segments = segment_series(candles, '4h')
+
+    block = _data_quality_block('BTCUSDT', '4h', candles, repair_report, segments, segments)
+
+    assert 'discarded' not in block
