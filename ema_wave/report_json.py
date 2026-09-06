@@ -28,12 +28,17 @@ ambiguity directly):
     `ohlc_repairs` (unambiguously a count, RepairReport.bars_repaired), and the
     per-segment span detail this would otherwise drop is already available from
     analyze._data_quality_block's printed output, which task 6.6 does not change.
-  - series-level `skipped_unusable_stop` is a plain passthrough (int or None), not
-    a per-variant dict, even though the count is genuinely different per variant
-    (V2-NoSL never rejects one). This module does not choose which variant's count
-    it is — the caller does; analyze.py's --json-out wiring passes V1-SL's, the
-    only engine-expressible variant, since "signals the deployed engine could not
-    have taken" is the number that matters for that series (EXECUTION_MODEL.md §0).
+  - series-level `skipped_unusable_stop_v1_sl` is a plain passthrough (int or
+    None), not a per-variant dict, even though the count is genuinely different
+    per variant (V2-NoSL never rejects one). This module does not choose which
+    variant's count it is — the caller does; analyze.py's --json-out wiring
+    passes V1-SL's, the only engine-expressible variant, since "signals the
+    deployed engine could not have taken" is the number that matters for that
+    series (EXECUTION_MODEL.md §0). Named `..._v1_sl`, not the bare
+    `skipped_unusable_stop` EXECUTION_MODEL.md §6's sketch still shows, per
+    task-5-6-findings-r1.md A2: the bare name doesn't say whose count it is, so
+    a consumer joining it against a V3 metrics block could mis-attribute it
+    silently.
   - `universe_version` has no source yet: docs/reports/2026-09-06-phase5-coverage.csv
     (the file the brief names) carries a `tier` column but no `universe_version`
     column, and `universe_version` is itself a Phase 4 concept (a Postgres table,
@@ -42,6 +47,7 @@ ambiguity directly):
 """
 
 import csv
+import math
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -184,7 +190,7 @@ def build_variant_entry(name, stats, data_source):
 
 def build_series_entry(symbol, interval, data_source, candles, variants,
                         tier=None, repair_report=None, segments=None, segments_to_run=None,
-                        skipped_unusable_stop=None):
+                        skipped_unusable_stop_v1_sl=None):
     """
     One `series[]` element (EXECUTION_MODEL.md §6), with a nested `variants[]` —
     "variants[] per series" (task-5-6-brief.md).
@@ -202,7 +208,9 @@ def build_series_entry(symbol, interval, data_source, candles, variants,
         two null/0 cases (see the module docstring for why this is a count, not
         a list of the discarded spans).
 
-    `skipped_unusable_stop` is a plain passthrough (int or None) — see the module
+    `skipped_unusable_stop_v1_sl` is a plain passthrough (int or None) — named for
+    whose count it is (task-5-6-findings-r1.md A2), since it is always V1-SL's
+    specifically, never a sum or a per-variant breakdown — see the module
     docstring for which run's count the caller is expected to supply.
     """
     ohlc_repairs = repair_report.bars_repaired if repair_report is not None else None
@@ -222,7 +230,7 @@ def build_series_entry(symbol, interval, data_source, candles, variants,
         'last_bar': _iso(candles[-1]['time']) if candles else None,
         'segments_discarded': segments_discarded,
         'ohlc_repairs': ohlc_repairs,
-        'skipped_unusable_stop': skipped_unusable_stop,
+        'skipped_unusable_stop_v1_sl': skipped_unusable_stop_v1_sl,
         'variants': variants,
     }
 
@@ -233,17 +241,34 @@ def build_series_entry(symbol, interval, data_source, candles, variants,
 
 def _sanitize(value):
     """
-    Recursively convert datetime-like leaves to ISO-8601 strings so the result is
-    directly json.dumps()-safe with no custom encoder — applied to
-    portfolio.run_portfolio()'s return, whose trades/equity_curve/rejected_signals
-    carry whatever `time` type the input series used (a real datetime in
-    production, a plain int in this package's own tests). Passes through dict/list
-    structure and every other value (including ints) unchanged.
+    Recursively convert datetime-like leaves to ISO-8601 strings, and non-finite
+    floats to None, so the result is directly json.dumps()-safe with no custom
+    encoder — applied to portfolio.run_portfolio()'s return, whose trades/
+    equity_curve/rejected_signals carry whatever `time` type the input series
+    used (a real datetime in production, a plain int in this package's own
+    tests), and to every metrics block, whose `profit_factor` is float('inf')
+    for any variant with zero losing trades (analyze.compute_stats — a
+    legitimate result, not a bug). Passes through dict/list structure and every
+    other value (including finite floats and ints) unchanged.
+
+    The non-finite -> None mapping matters because json.dumps's DEFAULT behaviour
+    (allow_nan=True) writes the bare, non-standard token `Infinity` for
+    float('inf') — invalid JSON no other language's parser accepts (confirmed:
+    `node -e "JSON.parse(...)"` throws) — rather than raising. Mapping to None
+    HERE, rather than passing allow_nan=False to json.dumps, is deliberate
+    (task-5-6-findings-r1.md I2): allow_nan=False turns a legitimate no-losing-
+    trades variant into a hard write failure instead of the honest "undefined
+    profit factor" that null is. None also survives json.loads unchanged, unlike
+    Infinity, which Python's json.loads *accepts* despite it being invalid JSON
+    — so a round-trip test cannot catch this; it must inspect json.dumps' output
+    text for the literal token (see test_report_json.py).
     """
     if isinstance(value, dict):
         return {k: _sanitize(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_sanitize(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     if hasattr(value, 'isoformat'):
         return value.isoformat()
     return value
@@ -255,13 +280,28 @@ def build_portfolio_block(portfolio_result):
     return dict — every field carried through, `time`-bearing structures
     JSON-sanitized (see _sanitize). Omit this block entirely from the report when
     there was no portfolio run (build_report's `portfolio=None`, the default).
+
+    `metrics` gains a `data_source` field, same rule as build_variant_entry's
+    ("every metrics block carries costs_modelled and data_source" —
+    task-5-6-brief.md; task-5-6-findings-r1.md I1) — hardcoded 'venue', which is
+    knowable by construction rather than a guess: portfolio.run_portfolio raises
+    ProxySeriesNotAllowed on anything else (a listing with costs_modelled=False
+    or cluster_id=None), so a portfolio block that exists at all was necessarily
+    built from venue-sourced series. `metrics` stays None (compute_stats' own
+    "zero trades" convention) when there were none, rather than a data_source
+    added onto a None.
     """
+    metrics = portfolio_result['metrics']
+    if metrics is not None:
+        metrics = dict(metrics)
+        metrics['data_source'] = 'venue'
+
     return {
         'caps': _sanitize(portfolio_result['caps']),
         'equity_curve': _sanitize(portfolio_result['equity_curve']),
         'trades': _sanitize(portfolio_result['trades']),
         'rejected_signals': _sanitize(portfolio_result['rejected_signals']),
-        'metrics': _sanitize(portfolio_result['metrics']),
+        'metrics': _sanitize(metrics),
     }
 
 

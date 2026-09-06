@@ -217,10 +217,13 @@ Consolidated JSON, one object:
 ```
 run       { generated_at, git_sha, config{...}, universe_version, initial_deposit }
 series[]  { symbol, interval, data_source, tier, bars, first_bar, last_bar,
-            segments_discarded[], ohlc_repairs, skipped_unusable_stop }
+            segments_discarded, ohlc_repairs, skipped_unusable_stop }
 variants[] per series { name, engine_expressible: bool, may_gate_capital: bool, metrics{...} }
 portfolio { caps{...}, equity_curve[], trades[], rejected_signals[], metrics{...} }
 ```
+
+`segments_discarded` is an integer count of discarded segments, not a list of segment
+descriptors — `null` means the guards have not run, `0` means they ran and discarded none.
 
 Every metrics block carries `costs_modelled` and `data_source`. A block with
 `data_source: "proxy"` carries `may_gate_capital: false` unconditionally.

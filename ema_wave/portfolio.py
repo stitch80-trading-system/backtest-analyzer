@@ -20,9 +20,11 @@ Scope this module deliberately does NOT cover:
     `may_gate_capital` to V1-SL, the sole engine-expressible, single-position
     variant — V5/V6 are research variants that may never gate capital on any tier,
     so a portfolio engine has no obligation to reproduce their accumulation
-    behaviour. variant_cfg's `multi` key (VARIANTS[name]['multi']) is therefore
-    never read here — only `use_sl` and `be_at_r`, the same two knobs
-    run_single_position takes.
+    behaviour. `run_portfolio` therefore RAISES MultiPositionVariantNotAllowed if
+    `variant_cfg['multi']` is truthy (task-5-6-findings-r1.md A1) rather than
+    silently running a plausible-looking but not-actually-V5/V6 result — `multi`
+    IS read, only to refuse it. Only `use_sl` and `be_at_r` — the same two knobs
+    run_single_position takes — drive the simulation itself.
   - Data guards (G1/G2/G3, dataguards.py). `SeriesInput.candles` is assumed
     ALREADY guarded (positivity-checked, gap-segmented, OHLC-repaired) by the
     caller — this module is pure accounting over whatever bars it's given, the
@@ -108,6 +110,18 @@ class ProxySeriesNotAllowed(Exception):
     """
 
 
+class MultiPositionVariantNotAllowed(Exception):
+    """
+    Raised by run_portfolio when variant_cfg['multi'] is truthy (task-5-6-
+    findings-r1.md A1). This module holds at most one open position per series
+    (module docstring) and cannot honestly reproduce V5-Multi/V6-MBE1R's same-
+    underlying accumulation — running one through here anyway would silently
+    return a plausible-looking result that is not actually that variant. Only
+    single-position variants (V1-SL, V2-NoSL, V3-BE1R, V4-BE2R) may run through
+    the portfolio simulator.
+    """
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # POSITION BOOKKEEPING
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -153,14 +167,23 @@ class _PortfolioPosition:
         self.funding_cost = 0.0
         self.realized_pnl = 0.0  # NET pnl once closed
         self.close_price = None
+        self.exit_time = None
         self.status = None
 
     def _pnl_per_unit(self, price):
         return (price - self.entry) if self.side == 'BUY' else (self.entry - price)
 
-    def close(self, price):
-        """Finalize at `price` (the honest market fill — EXECUTION_MODEL.md §2)."""
+    def close(self, price, exit_time):
+        """
+        Finalize at `price` (the honest market fill — EXECUTION_MODEL.md §2).
+        `exit_time` is the bar timestamp this position actually closed on — the
+        caller's `t` in the main loop, or the last candle's time in the "close
+        remaining" tail. Recorded (task-5-6-findings-r1.md I5) so a caller can
+        order trades by when they truly closed, not by when they opened: C1's fix
+        depends on this — see run_portfolio's final sort.
+        """
         self.close_price = price
+        self.exit_time = exit_time
         self.gross_pnl = self._pnl_per_unit(price) * self.pos_size
         self.fee_cost = fee_cost(self.listing, self.entry, price, self.pos_size)
         self.funding_cost = funding_cost(self.listing, self.interval, self.side, self.pos_size, self.held_closes)
@@ -177,13 +200,14 @@ class _PortfolioPosition:
                 self.current_sl = self.entry
 
     def to_trade_dict(self, equity):
-        """Same shape as analyze's engines produce, plus 'symbol' (task-5-6-brief.md
-        §Returns) — so compute_stats and report_json consume portfolio trades and
-        single-name trades identically."""
+        """Same shape as analyze's engines produce, plus 'symbol' and 'exit_time'
+        (task-5-6-brief.md §Returns, task-5-6-findings-r1.md I5) — so compute_stats
+        and report_json consume portfolio trades and single-name trades identically."""
         pnl_pct = (self.realized_pnl / (equity - self.realized_pnl)) * 100 if (equity - self.realized_pnl) > 0 else 0
         return {
             'symbol': self.symbol,
             'time': self.sig_time,
+            'exit_time': self.exit_time,
             'side': self.side,
             'type': self.sig_type,
             'entry': self.entry,
@@ -224,12 +248,14 @@ def _close_status(event_reason, pos, new_side):
 def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
     """
     Run every series in `series_inputs` against ONE shared equity (EXECUTION_MODEL.md
-    §5). `variant_cfg` is a VARIANTS[name]-shaped dict — only `use_sl` and `be_at_r`
-    are read (see the module docstring for why `multi` is not).
+    §5). `variant_cfg` is a VARIANTS[name]-shaped dict: `use_sl` and `be_at_r` drive
+    the simulation; `multi` is read only to raise if it's truthy (see the module
+    docstring's scope note and A1 below).
 
-    Raises MixedIntervals if series_inputs do not all share one `interval`, and
-    ProxySeriesNotAllowed if any listing has costs_modelled=False or cluster_id=None
-    — both checked up front, before any bar is walked.
+    Raises MixedIntervals if series_inputs do not all share one `interval`,
+    ProxySeriesNotAllowed if any listing has costs_modelled=False or cluster_id=None,
+    and MultiPositionVariantNotAllowed if variant_cfg['multi'] is truthy — all three
+    checked up front, before any bar is walked.
 
     Timeline (the order matters and is exactly this, every timestamp):
 
@@ -247,10 +273,24 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
          cap state. This ordering is arbitrary but deterministic, so runs reproduce
          — it is also a Phase 7 sweep dimension.
 
-    Returns a dict: caps, trades (+'symbol' per trade), rejected_signals
-    ({time, symbol, side, reason}), equity_curve ({time, equity} at every equity
-    change), metrics (compute_stats over the merged trade list, unchanged),
+    Returns a dict: caps, trades (+'symbol'/'exit_time' per trade, sorted by
+    exit_time — task-5-6-findings-r1.md C1/I5), rejected_signals ({time, symbol,
+    side, reason}), equity_curve ({time, equity} at every equity change, seeded
+    with {t0, INITIAL_DEPOSIT} and sorted by time — I4), metrics (compute_stats
+    over the exit-ordered trade list — see the C1 fix note below), and
     skipped_unusable_stop (int).
+
+    C1 fix (task-5-6-findings-r1.md): trades are APPENDED in exit order (that is
+    what equity actually compounds along), but the "close remaining" tail can
+    append a trade whose own exit_time precedes trades already appended by the
+    main loop (a series that ends early still gets closed only after the main
+    loop has walked every later timestamp from OTHER series). So append order
+    alone is not reliably exit-chronological once a tail fires — trades are
+    explicitly SORTED BY exit_time (never by the entry `time`) before compute_stats
+    ever sees them, and that same correctly-ordered list is what's returned.
+    Sorting by entry time here — as this function used to — corrupts final_equity
+    (trades[-1]['equity'] stops being the last trade to actually CLOSE) and every
+    drawdown figure compute_stats derives from walking the list in order.
     """
     for si in series_inputs:
         if si.listing.cluster_id is None or not si.listing.costs_modelled:
@@ -266,6 +306,17 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
             f'run_portfolio requires every series_input to share one interval, got {sorted(intervals)} '
             f'— two positions on one underlying from two timeframes is not something the caps model '
             f'(EXECUTION_MODEL.md §5). Run one interval at a time.'
+        )
+
+    # A1 (task-5-6-findings-r1.md): a multi-position variant cannot be honestly
+    # reproduced by a simulator that holds at most one open position per series
+    # (module docstring) — raise rather than silently returning a plausible
+    # result that is not actually V5-Multi/V6-MBE1R.
+    if variant_cfg['multi']:
+        raise MultiPositionVariantNotAllowed(
+            f"variant_cfg (label={variant_cfg.get('label')!r}) has multi=True — run_portfolio holds "
+            f"at most one open position per series and cannot reproduce same-underlying accumulation "
+            f"(EXECUTION_MODEL.md §0). Only V1-SL/V2-NoSL/V3-BE1R/V4-BE2R may run through here."
         )
 
     # Direct indexing, not .get() (matches analyze.run_variant's cfg['use_sl'] /
@@ -286,7 +337,13 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
     equity = INITIAL_DEPOSIT
     trades = []
     rejected_signals = []
-    equity_curve = []
+    # Seeded with {t0, INITIAL_DEPOSIT} so this is a CURVE (a value at every point
+    # in time) rather than a delta list that starts wherever the first trade
+    # happens to close (task-5-6-findings-r1.md I4) — sorted by time before
+    # returning, below, since the "close remaining" tail can append an entry
+    # whose time precedes ones the main loop already appended (same reasoning as
+    # the C1 fix on `trades`, above).
+    equity_curve = [{'time': all_times[0], 'equity': equity}] if all_times else []
     skipped_unusable_stop = 0
 
     open_by_symbol = {}                     # symbol -> _PortfolioPosition
@@ -310,7 +367,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
             event = resolve_bar_exit(bar, pos.side, pos.current_sl, signal_on_bar, is_last_bar)
 
             if event is not None:
-                pos.close(event.price)
+                pos.close(event.price, exit_time=t)
                 pos.status = _close_status(event.reason, pos, sig_here['signal'] if sig_here else None)
                 equity += pos.realized_pnl
                 trades.append(pos.to_trade_dict(equity))
@@ -367,7 +424,11 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
                 be_threshold = abs(entry_price - sl_price) * be_at_r
 
             open_by_symbol[symbol] = _PortfolioPosition(
-                symbol=symbol, side=side, sig_type=sig.get('signal_type'),
+                # Direct indexing, not .get() (task-5-6-findings-r1.md minor):
+                # sig['signal'], sig['close'] and sig['sl_price'] above already
+                # index directly — a signal missing 'signal_type' is a caller bug
+                # and should raise loudly, not silently label the trade type None.
+                symbol=symbol, side=side, sig_type=sig['signal_type'],
                 entry=entry_price, sl=sl_price, pos_size=pos_size, be_threshold=be_threshold,
                 listing=listing, interval=interval_of[symbol], cluster_id=cluster_id, sig_time=t,
             )
@@ -383,7 +444,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
     for symbol in list(open_by_symbol.keys()):
         pos = open_by_symbol[symbol]
         last_candle = candles_of[symbol][-1]
-        pos.close(last_candle['close'])
+        pos.close(last_candle['close'], exit_time=last_candle['time'])
         pos.status = 'Open (EOD)'
         equity += pos.realized_pnl
         trades.append(pos.to_trade_dict(equity))
@@ -393,7 +454,14 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
         open_count -= 1
         cluster_open_count[pos.cluster_id] -= 1
 
-    trades.sort(key=lambda tr: tr['time'])
+    # C1/I4 (task-5-6-findings-r1.md): sort by exit_time / time, NEVER by the
+    # entry `time` — see the exit-order note in this function's docstring for why
+    # append order alone (in particular across the "close remaining" tail) is not
+    # reliably chronological. `sorted()`, not `.sort()`, so this is unambiguously
+    # a fresh, correctly-ordered list handed to compute_stats below, not a
+    # reliance on in-place mutation happening to have run first.
+    trades = sorted(trades, key=lambda tr: tr['exit_time'])
+    equity_curve = sorted(equity_curve, key=lambda e: e['time'])
 
     label = f"Portfolio ({variant_cfg.get('label', 'custom variant')})"
     return {
@@ -421,10 +489,12 @@ def main():
     parser.add_argument('--interval', required=True, choices=['4h', '1d'],
                         help='A portfolio run is single-interval (EXECUTION_MODEL.md §5) — every '
                              'symbol is loaded at this one interval.')
-    parser.add_argument('--data-source', default='venue', dest='data_source', choices=['venue', 'proxy'],
-                        help="registry.lookup data_source for every symbol (default: venue). A proxy "
-                             "listing is rejected by run_portfolio itself, so 'venue' is the only "
-                             "choice that can succeed.")
+    parser.add_argument('--data-source', default='venue', dest='data_source', choices=['venue'],
+                        help="registry.lookup data_source for every symbol. 'venue' is the only "
+                             "accepted choice — run_portfolio itself raises ProxySeriesNotAllowed "
+                             "for a proxy listing (task-5-6-findings-r1.md minor), so offering "
+                             "'proxy' as a choice here would only produce an unhandled traceback "
+                             "instead of argparse's own clean 'invalid choice' error.")
     parser.add_argument('--variant', default='V1-SL', choices=list(VARIANTS.keys()),
                         help='Variant every series is run through (default: V1-SL, the only '
                              'engine-expressible variant, EXECUTION_MODEL.md §0).')

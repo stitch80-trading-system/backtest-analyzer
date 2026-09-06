@@ -8,7 +8,10 @@ import pytest
 from conftest import bar, signal
 
 from analyze import INITIAL_DEPOSIT, RISK_PCT, VARIANTS
-from portfolio import Caps, MixedIntervals, ProxySeriesNotAllowed, SeriesInput, run_portfolio
+from portfolio import (
+    Caps, MixedIntervals, MultiPositionVariantNotAllowed, ProxySeriesNotAllowed,
+    SeriesInput, run_portfolio,
+)
 from registry import Listing, lookup
 
 
@@ -118,6 +121,41 @@ def test_max_positions_per_cluster_rejects_second_from_same_cluster_admits_diffe
     assert rejected == {'time': 0, 'symbol': 'BBB', 'side': 'BUY', 'reason': 'max_positions_per_cluster'}
 
 
+def test_cluster_slot_frees_when_a_same_cluster_position_closes_admitting_a_later_signal():
+    """
+    I3 (task-5-6-findings-r1.md): the `cluster_open_count[pos.cluster_id] -= 1`
+    decrement on exit is completely untested by every other test in this file —
+    they only ever check admission at ONE timestamp, so deleting that line
+    produces zero failures elsewhere. Here AAA (cluster c1) closes at bar 1
+    (EOD); BBB (also cluster c1) signals at bar 3, strictly AFTER AAA has
+    already closed. Under max_positions_per_cluster=1, BBB must be admitted —
+    if the decrement were missing, cluster c1's count would stay pinned at 1
+    forever (a leaked slot) and BBB would be wrongly rejected, reporting a
+    plausible-looking under-performance with a rejection that looks legitimate.
+    """
+    signals_a = [signal(0, 'BUY', close=100, sl=90)]
+    candles_a = [
+        bar(0, o=100, h=101, l=99, c=100),
+        bar(1, o=101, h=103, l=99, c=102),  # AAA's last bar -> EOD close, frees cluster c1
+    ]
+    signals_b = [signal(3, 'BUY', close=50, sl=45)]  # fires well after AAA has already closed
+    candles_b = [
+        bar(3, o=50, h=51, l=49, c=50),
+        bar(4, o=50, h=52, l=48, c=51),
+    ]
+
+    series_inputs = [
+        SeriesInput('AAA', '4h', _listing('AAA', 'c1'), signals_a, candles_a),
+        SeriesInput('BBB', '4h', _listing('BBB', 'c1'), signals_b, candles_b),  # SAME cluster as AAA
+    ]
+    caps = Caps(max_concurrent_positions=10, max_positions_per_cluster=1)
+
+    result = run_portfolio(series_inputs, VARIANTS['V1-SL'], caps=caps)
+
+    assert result['rejected_signals'] == []
+    assert {t['symbol'] for t in result['trades']} == {'AAA', 'BBB'}
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Admission order
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -220,6 +258,44 @@ def test_proxy_listing_raises():
         run_portfolio(series_inputs, VARIANTS['V1-SL'])
 
 
+def test_multi_position_variant_raises():
+    """
+    A1 (task-5-6-findings-r1.md, adjudication): run_portfolio(inputs,
+    VARIANTS['V5-Multi']) used to silently return a plausible-looking result
+    that was not actually V5 — this module holds at most one open position per
+    series and never read variant_cfg['multi']. Now raises instead, the same
+    way the module already refuses an unexpected use_sl/be_at_r shape.
+    """
+    series_inputs = [
+        SeriesInput('AAA', '4h', _listing('AAA', 'c1'),
+                    [signal(0, 'BUY', close=100, sl=90)], [bar(0, o=100, h=101, l=99, c=100)]),
+    ]
+    with pytest.raises(MultiPositionVariantNotAllowed):
+        run_portfolio(series_inputs, VARIANTS['V5-Multi'])
+    with pytest.raises(MultiPositionVariantNotAllowed):
+        run_portfolio(series_inputs, VARIANTS['V6-MBE1R'])
+    # Sanity: every single-position variant still runs fine — the guard is
+    # specific to multi=True, not a blanket rejection.
+    for name in ('V1-SL', 'V2-NoSL', 'V3-BE1R', 'V4-BE2R'):
+        run_portfolio(series_inputs, VARIANTS[name])  # must not raise
+
+
+def test_signal_type_is_indexed_directly_not_defaulted():
+    """
+    Minor (task-5-6-findings-r1.md): `sig.get('signal_type')` used a silent
+    default while sig['signal']/sig['close']/sig['sl_price'] already index
+    directly — a signal missing 'signal_type' is a caller bug and must raise,
+    never silently label the trade type None.
+    """
+    bad_signal = {'time': 0, 'signal': 'BUY', 'close': 100, 'sl_price': 90,
+                  'sl_strategy': 'ATR_OFFSET', 'sl_pct': None}  # 'signal_type' deliberately omitted
+    series_inputs = [
+        SeriesInput('AAA', '4h', _listing('AAA', 'c1'), [bad_signal], [bar(0, o=100, h=101, l=99, c=100)]),
+    ]
+    with pytest.raises(KeyError):
+        run_portfolio(series_inputs, VARIANTS['V1-SL'])
+
+
 def test_costs_modelled_listing_with_no_cluster_also_raises():
     """
     The rejection is an OR, not an AND (portfolio.ProxySeriesNotAllowed's own
@@ -276,3 +352,140 @@ def test_rejected_signals_recorded_with_counts_and_reasons_for_all_three_rules()
     assert len(result['rejected_signals']) == 3
     assert result['skipped_unusable_stop'] == 1
     assert {t['symbol'] for t in result['trades']} == {'AAA', 'DDD'}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# C1 (task-5-6-findings-r1.md): compute_stats reads honest EXIT chronology, not
+# entry chronology — genuinely overlapping positions, reversed entry/exit order
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_metrics_reflect_exit_chronology_not_entry_chronology_with_overlapping_positions():
+    """
+    C1: `trades.sort(key=lambda tr: tr['time'])` used to run before compute_stats,
+    and `tr['time']` is the ENTRY time while trades are appended (and equity
+    compounds) in EXIT order. AAA enters FIRST (t=0) and exits LAST (t=10, a
+    +20,000 win); BBB enters SECOND (t=2, strictly after AAA) and exits FIRST
+    (t=3, a -1,000 stop-out) — a genuine overlap with entry order (AAA, BBB)
+    the REVERSE of exit order (BBB, AAA). A single-symbol check cannot expose
+    this bug at all (entry order IS exit order when at most one position is ever
+    open), which is exactly why the prior round's real-data E2E check
+    (--symbols BTCUSDT, one series) missed it.
+
+    Honest (exit-ordered) reading, hand-computed:
+      BBB closes first: equity 100,000 -> 99,000 (peak stays 100,000, dd=1,000 -> 1.0%)
+      AAA closes second: equity 99,000 -> 119,000 (new peak, dd=0)
+      => final_equity=119,000, return_pct=+19.0%, max_dd_pct=1.0%
+
+    (These are deliberately the same figures task-5-6-findings-r1.md's own C1
+    repro uses — reconstructing them independently here is itself a check that
+    this test models the same defect: entry-sorted, AAA's baked equity=119,000
+    would wrongly become trades[-1] only if AAA sorted last by entry among a
+    two-trade list — sorting by entry time instead puts AAA first / BBB last,
+    so the corrupted reading would show final=99,000 / return=-1.0% /
+    max_dd_pct=~16.8% — the exact numbers in that repro.)
+    """
+    signals_a = [signal(0, 'BUY', close=1000, sl=999)]  # dist=1 -> pos_size=(100_000*0.01)/1=1000
+    candles_a = [
+        bar(0, o=1000, h=1001, l=999, c=1000),      # entry bar
+        bar(10, o=1015, h=1021, l=1014, c=1020),    # AAA's last bar -> EOD win: (1020-1000)*1000=20,000
+    ]
+    signals_b = [signal(2, 'BUY', close=500, sl=499)]  # enters AFTER AAA; dist=1 -> pos_size=1000
+    candles_b = [
+        bar(2, o=500, h=501, l=499, c=500),         # entry bar
+        bar(3, o=500, h=502, l=497, c=501),         # low pierces stop=499 (no gap: open=500>499)
+    ]                                                # -> stops out at 499: (499-500)*1000=-1,000
+
+    series_inputs = [
+        SeriesInput('AAA', '4h', _listing('AAA', 'c1'), signals_a, candles_a),
+        SeriesInput('BBB', '4h', _listing('BBB', 'c2'), signals_b, candles_b),
+    ]
+
+    result = run_portfolio(series_inputs, VARIANTS['V1-SL'])
+
+    trade_a = next(t for t in result['trades'] if t['symbol'] == 'AAA')
+    trade_b = next(t for t in result['trades'] if t['symbol'] == 'BBB')
+    assert trade_a['pnl'] == pytest.approx(20_000.0)
+    assert trade_b['pnl'] == pytest.approx(-1_000.0)
+    assert (trade_a['time'], trade_b['time']) == (0, 2)            # entry order: AAA, then BBB
+    assert (trade_a['exit_time'], trade_b['exit_time']) == (10, 3)  # AAA still exits LAST
+
+    # I5: the returned trades list itself is ordered by exit_time (BBB closed
+    # first), not by entry time (which would read AAA, BBB) and not by whichever
+    # order they happened to be appended in.
+    assert [t['symbol'] for t in result['trades']] == ['BBB', 'AAA']
+
+    metrics = result['metrics']
+    assert metrics['final_equity'] == pytest.approx(119_000.0)
+    assert metrics['return_pct'] == pytest.approx(19.0)
+    assert metrics['max_dd_pct'] == pytest.approx(1.0)
+
+
+def test_equity_curve_is_chronological_and_seeded_with_initial_deposit():
+    """
+    I4: equity_curve must be a CURVE (a value at every point in time, starting
+    from INITIAL_DEPOSIT at the run's first timestamp), not a delta list that
+    starts wherever the first trade happens to close, and it must be sorted —
+    the "close remaining" tail can append an entry whose time precedes ones the
+    main loop already appended for other series. Reuses the C1 scenario above:
+    AAA's own last bar (t=10) is walked by the main loop for BBB's series too
+    (BBB has no bar there), so nothing here actually exercises tail-vs-main-loop
+    misordering, but the seed/sort/monotonic-value properties are checked
+    directly regardless.
+    """
+    signals_a = [signal(0, 'BUY', close=1000, sl=999)]
+    candles_a = [
+        bar(0, o=1000, h=1001, l=999, c=1000),
+        bar(10, o=1015, h=1021, l=1014, c=1020),
+    ]
+    signals_b = [signal(2, 'BUY', close=500, sl=499)]
+    candles_b = [
+        bar(2, o=500, h=501, l=499, c=500),
+        bar(3, o=500, h=502, l=497, c=501),
+    ]
+    series_inputs = [
+        SeriesInput('AAA', '4h', _listing('AAA', 'c1'), signals_a, candles_a),
+        SeriesInput('BBB', '4h', _listing('BBB', 'c2'), signals_b, candles_b),
+    ]
+
+    result = run_portfolio(series_inputs, VARIANTS['V1-SL'])
+    curve = result['equity_curve']
+
+    assert curve[0] == {'time': 0, 'equity': INITIAL_DEPOSIT}   # seeded at t0, not the first trade's time
+    times = [e['time'] for e in curve]
+    assert times == sorted(times)                                # chronological
+    assert curve[-1]['equity'] == pytest.approx(119_000.0)        # ends at the true final equity
+
+
+def test_equity_curve_sort_corrects_a_tail_close_that_lands_before_a_later_main_loop_close():
+    """
+    I4: the "close remaining" tail can append an entry whose OWN time precedes
+    entries the main loop already appended for a different, longer-running
+    series — reproduced directly (not just asserted-generic): AAA is a
+    SINGLE-BAR series (t=5, entry bar == last bar == no bar left to ever
+    resolve it against inside the main loop, so it can ONLY close via the
+    tail, at exit_time=5); BBB spans t=6..9 and closes ordinarily via the main
+    loop's own step 1 at t=9. In raw append order the tail's {time:5,...}
+    entry lands LAST (Python executes the tail only after the whole main loop
+    has finished), even though 5 < 9 — exactly task-5-6-findings-r1.md's own
+    repro shape ("equity_curve times: [5, 1]"). Without the final sort,
+    curve[-1] would be the tail's stale t=5 entry, not BBB's genuinely-latest
+    t=9 close.
+    """
+    signals_a = [signal(5, 'BUY', close=100, sl=90)]
+    candles_a = [bar(5, o=100, h=101, l=99, c=100)]              # single bar -> tail-only close
+    signals_b = [signal(6, 'BUY', close=50, sl=45)]
+    candles_b = [
+        bar(6, o=50, h=51, l=49, c=50),
+        bar(9, o=50, h=52, l=48, c=51),                          # BBB's last bar -> ordinary EOD close at t=9
+    ]
+    series_inputs = [
+        SeriesInput('AAA', '4h', _listing('AAA', 'c1'), signals_a, candles_a),
+        SeriesInput('BBB', '4h', _listing('BBB', 'c2'), signals_b, candles_b),
+    ]
+
+    result = run_portfolio(series_inputs, VARIANTS['V1-SL'])
+    curve = result['equity_curve']
+
+    times = [e['time'] for e in curve]
+    assert times == sorted(times)
+    assert curve[-1]['time'] == 9  # BBB's genuinely-latest close, not AAA's stale tail entry

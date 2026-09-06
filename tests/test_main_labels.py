@@ -637,8 +637,8 @@ def test_build_series_report_entry_skipped_unusable_stop_is_v1_sl_specifically()
         skipped_by_variant={'V1-SL': 1, 'V2-NoSL': 7},
     )
 
-    assert entry_a['skipped_unusable_stop'] == 7
-    assert entry_b['skipped_unusable_stop'] == 1
+    assert entry_a['skipped_unusable_stop_v1_sl'] == 7
+    assert entry_b['skipped_unusable_stop_v1_sl'] == 1
 
 
 def test_build_series_report_entry_segments_discarded_null_when_guards_not_passed():

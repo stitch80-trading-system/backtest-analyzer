@@ -94,9 +94,106 @@ def test_portfolio_block_from_a_real_run_portfolio_round_trips_with_datetime_tim
     decoded = json.loads(json.dumps(report))  # must not raise despite raw datetime `time` values
 
     assert decoded['portfolio']['trades'][0]['time'] == t0.isoformat()
+    assert decoded['portfolio']['trades'][0]['exit_time'] == t1.isoformat()
     assert decoded['portfolio']['trades'][0]['symbol'] == 'AAA'
-    assert decoded['portfolio']['equity_curve'][0]['time'] == t1.isoformat()
+    # I4: equity_curve is seeded with {t0, INITIAL_DEPOSIT} (a curve, not a delta
+    # list starting wherever the first trade closes) — [0] is that seed, [1] is
+    # this trade's own close at t1, and both must serialize through datetime ->
+    # ISO string the same way trades/rejected_signals do.
+    assert decoded['portfolio']['equity_curve'][0]['time'] == t0.isoformat()
+    assert decoded['portfolio']['equity_curve'][1]['time'] == t1.isoformat()
     assert decoded['portfolio']['metrics']['total'] == 1
+
+
+def test_portfolio_metrics_carries_data_source_venue():
+    """
+    I1 (task-5-6-findings-r1.md): portfolio.metrics had no `data_source` field at
+    all — "every metrics block carries costs_modelled and data_source"
+    (task-5-6-brief.md), so a Phase 7 consumer filtering metrics blocks by
+    data_source == 'venue' would silently drop the portfolio block entirely. The
+    value is knowable — 'venue' by construction — because run_portfolio raises
+    ProxySeriesNotAllowed on any listing that isn't costs_modelled=True with a
+    real cluster_id, so a portfolio block that exists at all was necessarily
+    built from venue-sourced series.
+    """
+    listing = Listing(underlying='AAA', venue='binance', wire_symbol='AAA', family='crypto',
+                       cluster_id='c1', fee_bps=0.0, funding_apr=0.0, funding_sd=1.0,
+                       is_primary=True, costs_modelled=True)
+    t0, t1 = datetime(2024, 1, 1), datetime(2024, 1, 2)
+    signals = [{'time': t0, 'signal': 'BUY', 'signal_type': 'TEST', 'close': 100.0,
+                'sl_price': 90.0, 'sl_strategy': 'ATR_OFFSET', 'sl_pct': None}]
+    candles = [
+        {'time': t0, 'open': 100.0, 'high': 101.0, 'low': 99.0, 'close': 100.0},
+        {'time': t1, 'open': 100.0, 'high': 105.0, 'low': 98.0, 'close': 103.0},
+    ]
+    series_inputs = [SeriesInput('AAA', '4h', listing, signals, candles)]
+
+    portfolio_result = run_portfolio(series_inputs, VARIANTS['V1-SL'])
+    block = report_json.build_portfolio_block(portfolio_result)
+
+    assert block['metrics']['data_source'] == 'venue'
+    assert block['metrics']['costs_modelled'] is True  # compute_stats' own field, untouched
+    json.dumps(block)  # still round-trips
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Non-finite floats sanitize to null, never the literal JSON token `Infinity`
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_infinite_profit_factor_is_sanitized_to_null_not_json_infinity():
+    """
+    I2 (task-5-6-findings-r1.md): compute_stats sets profit_factor=float('inf')
+    when a variant has zero losing trades (analyze.py's compute_stats) — a
+    LEGITIMATE result, not a bug, and must not become a hard write failure.
+    json.dumps' default behaviour (allow_nan=True) writes the bare, non-standard
+    token `Infinity` for float('inf') — not valid JSON (confirmed:
+    `node -e "JSON.parse(...)"` throws on it). Python's json.loads *accepts*
+    `Infinity` right back, so a round-trip test cannot catch this at all — this
+    test inspects the json.dumps output TEXT itself for the literal token, not
+    merely that the object round-trips.
+    """
+    stats = compute_stats([_trade(100.0, 'Closed by opposite signal', 100_100.0)], 'V1', costs_modelled=True)
+    assert stats['profit_factor'] == float('inf')  # zero losing trades -> the legitimate inf case
+
+    variants = [report_json.build_variant_entry('V1-SL', stats, 'venue')]
+    series = [report_json.build_series_entry(
+        symbol='BTCUSDT', interval='4h', data_source='venue',
+        candles=_candles(2), variants=variants, tier='Tier A',
+    )]
+    report = report_json.build_report(
+        series=series, caps={'max_concurrent_positions': 10, 'max_positions_per_cluster': 2},
+        initial_deposit=100_000.0, risk_pct=0.01, git_sha_value='deadbeefcafe',
+    )
+
+    text = json.dumps(report)
+    assert 'Infinity' not in text  # the literal (non-standard) token json.dumps would otherwise emit
+    assert report['series'][0]['variants'][0]['metrics']['profit_factor'] is None
+    decoded = json.loads(text)
+    assert decoded['series'][0]['variants'][0]['metrics']['profit_factor'] is None
+
+
+def test_infinite_profit_factor_in_portfolio_metrics_is_also_sanitized():
+    """Same I2 fix, through build_portfolio_block's own metrics — a real
+    run_portfolio() call with zero losing trades hits the identical
+    float('inf') profit_factor compute_stats produces for the isolated engines."""
+    listing = Listing(underlying='AAA', venue='binance', wire_symbol='AAA', family='crypto',
+                       cluster_id='c1', fee_bps=0.0, funding_apr=0.0, funding_sd=1.0,
+                       is_primary=True, costs_modelled=True)
+    t0, t1 = datetime(2024, 1, 1), datetime(2024, 1, 2)
+    signals = [{'time': t0, 'signal': 'BUY', 'signal_type': 'TEST', 'close': 100.0,
+                'sl_price': 90.0, 'sl_strategy': 'ATR_OFFSET', 'sl_pct': None}]
+    candles = [
+        {'time': t0, 'open': 100.0, 'high': 101.0, 'low': 99.0, 'close': 100.0},
+        {'time': t1, 'open': 100.0, 'high': 105.0, 'low': 98.0, 'close': 103.0},  # EOD win -> zero losers
+    ]
+    series_inputs = [SeriesInput('AAA', '4h', listing, signals, candles)]
+    portfolio_result = run_portfolio(series_inputs, VARIANTS['V1-SL'])
+    assert portfolio_result['metrics']['profit_factor'] == float('inf')
+
+    block = report_json.build_portfolio_block(portfolio_result)
+    text = json.dumps(block)
+    assert 'Infinity' not in text
+    assert block['metrics']['profit_factor'] is None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

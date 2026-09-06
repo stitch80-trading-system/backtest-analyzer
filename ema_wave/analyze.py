@@ -419,6 +419,7 @@ class OpenPosition:
         self.funding_cost = 0.0
         self.realized_pnl = 0.0  # NET pnl once closed — see _close()
         self.close_price = None
+        self.exit_time = None
         self.status = None
         self.closed = False
 
@@ -428,15 +429,19 @@ class OpenPosition:
     def _pnl_per_unit(self, price):
         return (price - self.entry) if self.side == 'BUY' else (self.entry - price)
 
-    def _close(self, price):
+    def _close(self, price, exit_time):
         """
         Finalize the position at `price`: fill price stays the honest market
         price (EXECUTION_MODEL.md §2), and gross P&L / fee / funding are computed
         from it and from `held_closes`. `self.realized_pnl` — what every caller
         adds to equity and reports as the trade's `pnl` — is set to the NET
-        (after-cost) number, never gross.
+        (after-cost) number, never gross. `exit_time` is the bar this position
+        actually closed on (task-5-6-findings-r1.md C2/I5) — recorded so
+        run_multi_position can sort its returned trades by when they truly
+        closed rather than by when they opened; see that function's final sort.
         """
         self.close_price = price
+        self.exit_time = exit_time
         self.gross_pnl = self._pnl_per_unit(price) * self.pos_size
         self.fee_cost = fee_cost(self.listing, self.entry, price, self.pos_size)
         self.funding_cost = funding_cost(self.listing, self.interval, self.side, self.pos_size, self.held_closes)
@@ -468,7 +473,7 @@ class OpenPosition:
         if event is None:
             return None
 
-        self._close(event.price)
+        self._close(event.price, exit_time=bar['time'])
 
         if event.reason == 'gap':
             self.status = 'Stopped at breakeven (gap)' if _is_breakeven(self.entry, self.current_sl) else 'Stopped out (gap)'
@@ -495,7 +500,7 @@ class OpenPosition:
             if self.max_favorable >= self.be_threshold and self.current_sl != self.entry:
                 self.current_sl = self.entry
 
-    def close_at(self, price, reason):
+    def close_at(self, price, exit_time, reason):
         """
         Used only when this position's entry bar was itself the last bar of the
         series (see the "Close remaining" tail in run_multi_position) — there is
@@ -503,13 +508,14 @@ class OpenPosition:
         """
         if self.is_closed():
             return
-        self._close(price)
+        self._close(price, exit_time=exit_time)
         self.status = reason
 
     def to_dict(self, equity):
         pnl_pct = (self.realized_pnl / (equity - self.realized_pnl)) * 100 if (equity - self.realized_pnl) > 0 else 0
         return {
             'time': self.sig_time,
+            'exit_time': self.exit_time,
             'side': self.side,
             'type': self.sig_type,
             'entry': self.entry,
@@ -614,14 +620,26 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r, listi
     # Close remaining (only reachable when a position's entry bar was itself the
     # last bar of the series, so the loop above never got to stop-check it)
     if open_positions:
-        last_close = candles[-1]['close']
+        last_candle = candles[-1]
         for pos in open_positions:
             if not pos.is_closed():
-                pos.close_at(last_close, 'End of data')
+                pos.close_at(last_candle['close'], exit_time=last_candle['time'], reason='End of data')
                 equity += pos.realized_pnl
                 trades.append(pos.to_dict(equity))
 
-    trades.sort(key=lambda t: t['time'])
+    # C2 (task-5-6-findings-r1.md): sort by exit_time, NEVER by the entry `time`
+    # — same defect and same fix as portfolio.run_portfolio's C1 (see its
+    # docstring). Trades are appended in exit order already (this engine walks
+    # ONE series' own single timeline, so — unlike run_portfolio's cross-series
+    # "close remaining" tail — there is no later timestamp from another series
+    # to make the tail append out of order here), but the entry-time sort this
+    # line used to do actively scrambled that: compute_stats reads trades[-1]
+    # ['equity'] as final_equity and walks the list in append order for
+    # drawdown, both of which assume the list order IS the order equity actually
+    # evolved. Sorting explicitly by exit_time (rather than leaving the list
+    # unsorted) keeps that invariant correct and self-evident regardless of
+    # append order.
+    trades.sort(key=lambda t: t['exit_time'])
     return trades, skipped_unusable_stop
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -914,8 +932,11 @@ def _build_series_report_entry(symbol, interval, data_source, seg_candles, all_s
     compute_stats, possibly None for a zero-trade variant). `skipped_by_variant`
     is main()'s own `{vname: skipped_unusable_stop}` dict; this function reads
     only V1-SL's count — the only engine_expressible variant (EXECUTION_MODEL.md
-    §0) — see report_json.build_series_entry's own docstring for the full
-    reasoning on why the series-level count is one variant's, not all six's.
+    §0) — into the `skipped_unusable_stop_v1_sl` field (task-5-6-findings-r1.md
+    A2: named for whose count it is, so a consumer joining it against a V3
+    metrics block cannot mis-attribute it silently) — see
+    report_json.build_series_entry's own docstring for the full reasoning on why
+    the series-level count is one variant's, not all six's.
     """
     variant_entries = [report_json.build_variant_entry(vname, stats, data_source)
                         for vname, stats in all_stats]
@@ -924,7 +945,7 @@ def _build_series_report_entry(symbol, interval, data_source, seg_candles, all_s
         candles=seg_candles, variants=variant_entries,
         tier=report_json.lookup_tier(symbol, interval),
         repair_report=repair_report, segments=segments, segments_to_run=segments_to_run,
-        skipped_unusable_stop=skipped_by_variant.get('V1-SL'),
+        skipped_unusable_stop_v1_sl=skipped_by_variant.get('V1-SL'),
     )
 
 # ═══════════════════════════════════════════════════════════════════════════════

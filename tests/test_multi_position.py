@@ -7,7 +7,7 @@ import pytest
 
 from conftest import bar, signal, NO_COST_LISTING, COST_LISTING
 
-from analyze import run_multi_position, INITIAL_DEPOSIT
+from analyze import run_multi_position, compute_stats, INITIAL_DEPOSIT
 
 
 def test_regression_6_2_stop_wins_over_reversal_on_same_bar():
@@ -201,3 +201,60 @@ def test_pnl_is_net_of_fees_and_funding_and_equity_compounds_off_net():
     assert trade['pnl'] == pytest.approx(378.6593607305936)
     # Equity compounds off net, not gross (there is exactly one trade here).
     assert trade['equity'] == pytest.approx(INITIAL_DEPOSIT + trade['pnl'])
+
+
+def test_compute_stats_reads_honest_exit_chronology_not_entry_chronology():
+    """
+    C2 (task-5-6-findings-r1.md): the identical defect to portfolio.py's C1, and
+    the identical fix, inside run_multi_position: `trades.sort(key=lambda t:
+    t['time'])` used to run before returning, and 'time' is the ENTRY time while
+    trades are appended (and equity compounds) in EXIT order. Two same-direction
+    (accumulating) positions on ONE series: A opens FIRST (t=0, wide stop=80,
+    survives) and closes LAST via EOD with a +2,000 win; B opens SECOND (t=2,
+    tighter stop=94, same direction so it accumulates rather than closing A) and
+    closes FIRST via its own stop at t=3, a -1,000 loss — entry order (A, B) is
+    the REVERSE of exit order (B, A). This is also a named cause behind the
+    published V5-Multi 1d figure (docs/ema-wave-backtest-findings.md §5), which
+    run_multi_position computes.
+
+    Honest (exit-ordered) reading, hand-computed:
+      B closes first: equity 100,000 -> 99,000 (peak stays 100,000, dd=1,000 -> 1.0%)
+      A closes second: equity 99,000 -> 101,000 (new peak, dd=0)
+      => final_equity=101,000, return_pct=+1.0%, max_dd_pct=1.0%
+    An entry-time sort instead puts A's dict (baked equity=101,000) before B's
+    (baked equity=99,000): final_equity would read 99,000 (return -1.0%) and the
+    drawdown walk would see equity RISE to 101,000 then fall to 99,000, reading
+    max_dd_pct as (101,000-99,000)/101,000*100 ~= 1.98% instead of the true 1.0%.
+    """
+    signals = [
+        signal(0, 'BUY', close=100, sl=80),   # position A: dist=20 -> pos_size=(100_000*0.01)/20=50
+        signal(2, 'BUY', close=102, sl=94),   # position B: same side -> accumulates; dist=8 -> pos_size=1000/8=125
+    ]
+    candles = [
+        bar(0, o=100, h=101, l=99, c=100),    # A's entry bar
+        bar(1, o=100, h=102, l=98, c=101),    # quiet bar, A survives (low 98 > A's stop 80)
+        bar(2, o=101, h=103, l=100, c=102),   # B's entry bar (A checked too: low 100 > 80, survives)
+        bar(3, o=100, h=101, l=90, c=93),     # low(90) pierces B's stop(94) but not A's(80) -> B stops out at 94
+        bar(4, o=100, h=141, l=93, c=140),    # A's last bar, low(93) > 80 -> EOD win at close=140
+    ]
+    candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
+
+    trades, skipped = run_multi_position(signals, candles, candle_time_idx, use_sl=True, be_at_r=None,
+                                          listing=NO_COST_LISTING, interval='4h')
+
+    assert skipped == 0
+    pos_a = next(t for t in trades if t['entry'] == 100)
+    pos_b = next(t for t in trades if t['entry'] == 102)
+    assert pos_a['pnl'] == pytest.approx(2_000.0)
+    assert pos_b['pnl'] == pytest.approx(-1_000.0)
+    assert (pos_a['time'], pos_b['time']) == (0, 2)            # entry order: A, then B
+    assert (pos_a['exit_time'], pos_b['exit_time']) == (4, 3)  # A still exits LAST
+
+    # I5-equivalent: the returned list itself is exit-ordered (B first), not
+    # entry-ordered and not merely whatever order they happened to be appended.
+    assert [t['entry'] for t in trades] == [102, 100]
+
+    stats = compute_stats(trades, 'test', costs_modelled=False)
+    assert stats['final_equity'] == pytest.approx(101_000.0)
+    assert stats['return_pct'] == pytest.approx(1.0)
+    assert stats['max_dd_pct'] == pytest.approx(1.0)
