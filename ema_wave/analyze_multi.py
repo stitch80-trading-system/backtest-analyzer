@@ -11,303 +11,36 @@ Usage:
 Expects files in the same directory:
   - signals_<SYMBOL>_1d.csv  (EMA Wave signals exported from TimescaleDB)
   - allcandles_<SYMBOL>_1d.csv  (full candle data with high/low)
+
+This file used to carry its own copy of the sizing/ordering/breakeven engine, with
+all three of that copy's original defects still live (absolute-epsilon sizing, a
+gap filling at the stop instead of the actual open, and an opposite-signal close
+with no stop check at all — task 2.3 review finding I1). It now imports the single
+shared implementation from analyze.py / execution.py instead of maintaining a
+second, divergent copy of EXECUTION_MODEL.md §1's ordering rule. See the comment
+on the compute_stats import below for why that one is imported too, not kept as
+this file's own (materially different) implementation.
 """
 
-import csv
-import os
 import sys
-from copy import deepcopy
-from datetime import datetime
 from pathlib import Path
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# CONFIGURATION
-# ═══════════════════════════════════════════════════════════════════════════════
+sys.path.insert(0, str(Path(__file__).parent))
 
-INITIAL_DEPOSIT = 100_000.0
-RISK_PCT = 0.01
-FALLBACK_SL_PCT = 0.10
-
-VARIANTS = {
-    'V1-SL':     {'multi': False, 'use_sl': True,  'be_at_r': None, 'label': 'Base: ATR SL + opposite signal'},
-    'V2-NoSL':   {'multi': False, 'use_sl': False, 'be_at_r': None, 'label': 'No SL, opposite signal only'},
-    'V3-BE1R':   {'multi': False, 'use_sl': True,  'be_at_r': 1.0,  'label': 'SL + breakeven at 1R'},
-    'V4-BE2R':   {'multi': False, 'use_sl': True,  'be_at_r': 2.0,  'label': 'SL + breakeven at 2R'},
-    'V5-Multi':  {'multi': True,  'use_sl': True,  'be_at_r': None, 'label': 'Multi-pos: SL + opposite close'},
-    'V6-MBE1R':  {'multi': True,  'use_sl': True,  'be_at_r': 1.0,  'label': 'Multi-pos: SL + BE at 1R'},
-}
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# DATA LOADING
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def parse_float(val):
-    if val is None or val.strip() == '':
-        return None
-    return float(val)
-
-def parse_time(val):
-    val = val.strip()
-    for fmt in ('%Y-%m-%d %H:%M:%S+00', '%Y-%m-%d %H:%M:%S+00:00', '%Y-%m-%d %H:%M:%S'):
-        try:
-            return datetime.strptime(val, fmt)
-        except ValueError:
-            continue
-    if '+' in val:
-        val = val.rsplit('+', 1)[0]
-    return datetime.strptime(val, '%Y-%m-%d %H:%M:%S')
-
-def load_signals(filepath):
-    signals = []
-    with open(filepath) as f:
-        for row in csv.DictReader(f):
-            signals.append({
-                'time': parse_time(row['open_time']),
-                'signal': row['signal'],
-                'signal_type': row['signal_type'],
-                'close': float(row['close']),
-                'sl_price': parse_float(row.get('sl_price', '')),
-                'sl_strategy': row.get('sl_strategy', ''),
-                'sl_pct': parse_float(row.get('sl_pct', '')),
-            })
-    return signals
-
-def load_candles(filepath):
-    candles = []
-    with open(filepath) as f:
-        for row in csv.DictReader(f):
-            candles.append({
-                'time': parse_time(row['open_time']),
-                'high': float(row['high']),
-                'low': float(row['low']),
-                'close': float(row['close']),
-            })
-    return candles
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# POSITION SIZING
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def calc_position_size(equity, entry_price, sl_price):
-    risk_amount = equity * RISK_PCT
-    if sl_price is not None:
-        sl_distance = abs(entry_price - sl_price)
-    else:
-        sl_distance = entry_price * FALLBACK_SL_PCT
-    if sl_distance < 0.01:
-        sl_distance = entry_price * FALLBACK_SL_PCT
-    return risk_amount / sl_distance
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# SINGLE-POSITION ENGINE
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
-    equity = INITIAL_DEPOSIT
-    trades = []
-
-    for sig_idx, sig in enumerate(signals):
-        entry_price = sig['close']
-        side = sig['signal']
-        sl_price = sig['sl_price'] if use_sl else None
-        original_sl = sl_price
-
-        start_idx = candle_time_idx.get(sig['time'])
-        if start_idx is None:
-            continue
-
-        next_sig_time = signals[sig_idx + 1]['time'] if sig_idx + 1 < len(signals) else None
-        pos_size = calc_position_size(equity, entry_price, sl_price)
-        exit_price = None
-        exit_time = None
-        exit_reason = 'open'
-        be_moved = False
-
-        for ci in range(start_idx + 1, len(candles)):
-            c = candles[ci]
-
-            # Check SL hit
-            if sl_price is not None:
-                if side == 'BUY' and c['low'] <= sl_price:
-                    exit_price = sl_price
-                    exit_time = c['time']
-                    exit_reason = 'breakeven_stop' if be_moved else 'stopped_out'
-                    break
-                elif side == 'SELL' and c['high'] >= sl_price:
-                    exit_price = sl_price
-                    exit_time = c['time']
-                    exit_reason = 'breakeven_stop' if be_moved else 'stopped_out'
-                    break
-
-            # Check breakeven
-            if be_at_r is not None and sl_price is not None and original_sl is not None and not be_moved:
-                r_dist = abs(entry_price - original_sl)
-                if side == 'BUY' and c['high'] >= entry_price + be_at_r * r_dist:
-                    sl_price = entry_price
-                    be_moved = True
-                elif side == 'SELL' and c['low'] <= entry_price - be_at_r * r_dist:
-                    sl_price = entry_price
-                    be_moved = True
-
-            # Check opposite/same signal
-            if next_sig_time and c['time'] >= next_sig_time:
-                exit_price = c['close']
-                exit_time = c['time']
-                exit_reason = 'opposite_signal'
-                break
-
-        if exit_price is None:
-            exit_price = candles[-1]['close']
-            exit_time = candles[-1]['time']
-            exit_reason = 'end_of_data'
-
-        if side == 'BUY':
-            pnl = (exit_price - entry_price) * pos_size
-        else:
-            pnl = (entry_price - exit_price) * pos_size
-
-        equity += pnl
-        trades.append({
-            'entry_time': sig['time'],
-            'exit_time': exit_time,
-            'side': side,
-            'entry_price': entry_price,
-            'exit_price': exit_price,
-            'sl_price': original_sl,
-            'pos_size': pos_size,
-            'pnl': pnl,
-            'equity': equity,
-            'exit_reason': exit_reason,
-            'signal_type': sig['signal_type'],
-        })
-
-    return trades
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# MULTI-POSITION ENGINE
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r):
-    equity = INITIAL_DEPOSIT
-    trades = []
-    open_positions = []
-
-    for sig_idx, sig in enumerate(signals):
-        entry_price = sig['close']
-        side = sig['signal']
-        start_idx = candle_time_idx.get(sig['time'])
-        if start_idx is None:
-            continue
-
-        # Close opposite positions
-        still_open = []
-        for pos in open_positions:
-            if pos['side'] != side:
-                pnl = ((entry_price - pos['entry_price']) * pos['pos_size']
-                       if pos['side'] == 'BUY'
-                       else (pos['entry_price'] - entry_price) * pos['pos_size'])
-                equity += pnl
-                trades.append({
-                    'entry_time': pos['entry_time'],
-                    'exit_time': sig['time'],
-                    'side': pos['side'],
-                    'entry_price': pos['entry_price'],
-                    'exit_price': entry_price,
-                    'sl_price': pos.get('original_sl'),
-                    'pos_size': pos['pos_size'],
-                    'pnl': pnl,
-                    'equity': equity,
-                    'exit_reason': 'opposite_signal',
-                    'signal_type': pos['signal_type'],
-                })
-            else:
-                still_open.append(pos)
-        open_positions = still_open
-
-        sl_price = sig['sl_price'] if use_sl else None
-        pos_size = calc_position_size(equity, entry_price, sl_price)
-
-        open_positions.append({
-            'entry_time': sig['time'],
-            'side': side,
-            'entry_price': entry_price,
-            'sl_price': sl_price,
-            'original_sl': sl_price,
-            'pos_size': pos_size,
-            'signal_type': sig['signal_type'],
-            'be_moved': False,
-        })
-
-    # Close remaining at end
-    if open_positions and candles:
-        last_close = candles[-1]['close']
-        for pos in open_positions:
-            pnl = ((last_close - pos['entry_price']) * pos['pos_size']
-                   if pos['side'] == 'BUY'
-                   else (pos['entry_price'] - last_close) * pos['pos_size'])
-            equity += pnl
-            trades.append({
-                'entry_time': pos['entry_time'],
-                'exit_time': candles[-1]['time'],
-                'side': pos['side'],
-                'entry_price': pos['entry_price'],
-                'exit_price': last_close,
-                'sl_price': pos.get('original_sl'),
-                'pos_size': pos['pos_size'],
-                'pnl': pnl,
-                'equity': equity,
-                'exit_reason': 'end_of_data',
-                'signal_type': pos['signal_type'],
-            })
-
-    return trades
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# VARIANT RUNNER & STATS
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def run_variant(vname, signals, candles, candle_time_idx):
-    v = VARIANTS[vname]
-    if v['multi']:
-        return run_multi_position(signals, candles, candle_time_idx, v['use_sl'], v['be_at_r'])
-    else:
-        return run_single_position(signals, candles, candle_time_idx, v['use_sl'], v['be_at_r'])
-
-def compute_stats(trades):
-    if not trades:
-        return None
-    wins = [t for t in trades if t['pnl'] > 0]
-    losses = [t for t in trades if t['pnl'] <= 0]
-    gross_profit = sum(t['pnl'] for t in wins) if wins else 0
-    gross_loss = abs(sum(t['pnl'] for t in losses)) if losses else 0.01
-
-    equity_curve = [INITIAL_DEPOSIT] + [t['equity'] for t in trades]
-    peak = equity_curve[0]
-    max_dd = 0
-    max_dd_pct = 0
-    for eq in equity_curve:
-        peak = max(peak, eq)
-        dd = peak - eq
-        if dd > max_dd:
-            max_dd = dd
-            max_dd_pct = dd / peak * 100
-
-    final_eq = trades[-1]['equity']
-    return {
-        'total': len(trades),
-        'wins': len(wins),
-        'losses': len(losses),
-        'win_rate': len(wins) / len(trades) * 100 if trades else 0,
-        'final_equity': final_eq,
-        'return_pct': (final_eq - INITIAL_DEPOSIT) / INITIAL_DEPOSIT * 100,
-        'profit_factor': gross_profit / gross_loss if gross_loss > 0 else float('inf'),
-        'max_dd': max_dd,
-        'max_dd_pct': max_dd_pct,
-        'avg_pnl': sum(t['pnl'] for t in trades) / len(trades),
-        'stopped': sum(1 for t in trades if t['exit_reason'] == 'stopped_out'),
-        'be_stops': sum(1 for t in trades if t['exit_reason'] == 'breakeven_stop'),
-        'opposite': sum(1 for t in trades if t['exit_reason'] == 'opposite_signal'),
-    }
+from analyze import (
+    INITIAL_DEPOSIT, RISK_PCT, FALLBACK_SL_PCT, VARIANTS,
+    parse_float, parse_time, load_signals, load_candles,
+    calc_position_size, _is_breakeven,
+    run_single_position, run_multi_position, run_variant,
+    # compute_stats is also analyze.py's, not a local copy: the old local version
+    # was written for this file's own (now-deleted) engine's trade-dict shape
+    # (`exit_reason`, `entry_price`, ...) and would KeyError on the shape the
+    # shared engine above actually returns (`status`, `entry`, ...). It was not a
+    # deliberately-different metrics view — task-2-3-report.md's "Fix round 1"
+    # section has the full comparison and flags this for the reviewer's ruling.
+    compute_stats,
+)
+from execution import resolve_bar_exit, is_usable_stop  # noqa: F401 — re-exported per finding I1
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # MAIN
@@ -373,10 +106,12 @@ def main():
         print(f'  {"-"*80}')
 
         symbol_results = {}
+        skipped_by_variant = {}
         for vname in VARIANTS:
-            trades = run_variant(vname, signals, candles, candle_time_idx)
-            stats = compute_stats(trades)
+            trades, skipped_unusable_stop = run_variant(vname, interval, signals, candles, candle_time_idx)
+            stats = compute_stats(trades, f'{symbol} {vname} ({VARIANTS[vname]["label"]})')
             symbol_results[vname] = stats
+            skipped_by_variant[vname] = skipped_unusable_stop
 
             if stats:
                 print(f'  {vname:<14} {stats["total"]:>7} {stats["win_rate"]:>6.1f}% '
@@ -385,6 +120,11 @@ def main():
                       f'{stats["stopped"]:>7} {stats["be_stops"]:>4}')
 
         summary[symbol] = symbol_results
+
+        # Trades rejected for an unusable stop (EXECUTION_MODEL.md §1) — never
+        # silently resized, so the cost of rejecting them must be visible here.
+        for vname in VARIANTS:
+            print(f'    {vname}: skipped (unusable stop): {skipped_by_variant[vname]}')
         print()
 
     # Cross-instrument comparison for V3-BE1R (best balanced variant)

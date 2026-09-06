@@ -151,3 +151,24 @@ def test_comfortably_short_of_min_stop_frac_is_unusable():
     entry = 100.0
     stop = entry - (entry * MIN_STOP_FRAC * 0.5)  # half the threshold distance away
     assert is_usable_stop(entry, stop, 'BUY') is False
+
+def test_exactly_at_min_stop_frac_boundary_is_usable():
+    """
+    The `>=` boundary, tested exactly rather than "comfortably" on either side (the
+    gap and stop boundaries above already get this treatment via `open == stop` and
+    `low == stop`). `>=` here and analyze._is_breakeven's `<` are exact complements:
+    together they partition every relative distance into usable-stop or
+    breakeven-stop with no gap and no overlap, which is what stops a usable stop
+    from ever also being classified as breakeven.
+
+    entry=10000 is deliberate, not arbitrary: `abs(entry - stop) / entry` must come
+    out bit-for-bit equal to MIN_STOP_FRAC for this to test `>=` rather than `>` by
+    accident. At entry=100 (or 1, 1000, 8192, ...) the same construction lands about
+    5e-17 to the usable side of the threshold from float rounding in the subtraction
+    and division — comfortably close, but not the boundary, so `>=` and `>` cannot be
+    told apart there. Verified empirically; entry=10000 (and 50000, 100000) round-trip
+    exactly, entry=100 does not.
+    """
+    entry = 10000.0
+    stop = entry - (entry * MIN_STOP_FRAC)  # 9999.0 — bit-exact MIN_STOP_FRAC distance
+    assert is_usable_stop(entry, stop, 'BUY') is True

@@ -108,19 +108,25 @@ def load_candles(filepath):
 # POSITION SIZING
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def calc_position_size(equity, entry_price, sl_price, side):
+def calc_position_size(equity, entry_price, sl_price, side, use_sl):
     """
     Position size in units of the asset.
     Risk = 1% of equity.
     Position_size = risk / |entry - sl|.
-    If no SL: use 10% of entry as fallback SL distance (deliberate V2-NoSL convention).
-    If SL is unusable (wrong side of entry, or too close to distinguish — see
-    execution.is_usable_stop / EXECUTION_MODEL.md §1), return None: the caller must
-    reject the trade rather than silently resizing it against a broken stop.
+
+    use_sl=False (V2-NoSL convention): size off 10% of entry regardless of
+    sl_price — the deliberate fallback distance for the no-stop variant.
+    use_sl=True: sl_price must be present AND usable (on the losing side of
+    entry, and far enough from it to be distinguishable — see
+    execution.is_usable_stop / EXECUTION_MODEL.md §1). A missing or unusable
+    stop on a stop-using variant returns None: the caller must reject the
+    trade and count it, never resize it against a broken or absent stop. The
+    variant's own use_sl decides which rule applies — a null exported
+    sl_price cannot be mistaken for "this variant doesn't use a stop".
     """
     risk_amount = equity * RISK_PCT
-    if sl_price is not None:
-        if not is_usable_stop(entry_price, sl_price, side):
+    if use_sl:
+        if sl_price is None or not is_usable_stop(entry_price, sl_price, side):
             return None
         sl_distance = abs(entry_price - sl_price)
     else:
@@ -128,14 +134,14 @@ def calc_position_size(equity, entry_price, sl_price, side):
 
     return risk_amount / sl_distance
 
-def _is_breakeven(stop, entry):
+def _is_breakeven(entry, stop):
     """
     Relative breakeven classification (EXECUTION_MODEL.md §1) — replaces the old
     absolute `== entry_price` / `< 0.01` tests, which misclassify on instruments
     priced far from ~$1 (e.g. a 2%+ band on a $0.50 perp, or a blind spot on a
-    $100,000 one).
+    $100,000 one). Parameter order (entry, stop) matches is_usable_stop's.
     """
-    return stop is not None and abs(stop - entry) / entry < MIN_STOP_FRAC
+    return stop is not None and abs(entry - stop) / entry < MIN_STOP_FRAC
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # SINGLE-POSITION ENGINE
@@ -172,7 +178,7 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
 
         # Position sizing. An unusable stop on a stop-using variant rejects the
         # trade outright (EXECUTION_MODEL.md §1) rather than silently resizing it.
-        pos_size = calc_position_size(equity, entry_price, sl_price, side)
+        pos_size = calc_position_size(equity, entry_price, sl_price, side, use_sl)
         if pos_size is None:
             skipped_unusable_stop += 1
             continue
@@ -202,9 +208,9 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
             if exit_event is not None:
                 close_price = exit_event.price
                 if exit_event.reason == 'gap':
-                    status = 'Stopped at breakeven (gap)' if _is_breakeven(current_sl, entry_price) else 'Stopped out (gap)'
+                    status = 'Stopped at breakeven (gap)' if _is_breakeven(entry_price, current_sl) else 'Stopped out (gap)'
                 elif exit_event.reason == 'stop':
-                    status = 'Stopped at breakeven' if _is_breakeven(current_sl, entry_price) else 'Stopped out'
+                    status = 'Stopped at breakeven' if _is_breakeven(entry_price, current_sl) else 'Stopped out'
                 elif exit_event.reason == 'signal':
                     next_side = signals[sig_idx + 1]['signal'] if sig_idx + 1 < len(signals) else None
                     if next_side and next_side != side:
@@ -306,9 +312,9 @@ class OpenPosition:
         self.closed = True
 
         if event.reason == 'gap':
-            self.status = 'Stopped at breakeven (gap)' if _is_breakeven(self.current_sl, self.entry) else 'Stopped out (gap)'
+            self.status = 'Stopped at breakeven (gap)' if _is_breakeven(self.entry, self.current_sl) else 'Stopped out (gap)'
         elif event.reason == 'stop':
-            self.status = 'Stopped at breakeven' if _is_breakeven(self.current_sl, self.entry) else 'Stopped out'
+            self.status = 'Stopped at breakeven' if _is_breakeven(self.entry, self.current_sl) else 'Stopped out'
         elif event.reason == 'signal':
             self.status = 'Closed by opposite signal'
         else:  # 'eod'
@@ -385,9 +391,14 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r):
                 for pos in open_positions:
                     if pos.is_closed():
                         continue
-                    pos.resolve(candle, signal_on_bar=True, is_last_bar=is_last_bar)
-                    equity += pos.realized_pnl
-                    trades.append(pos.to_dict(equity))
+                    event = pos.resolve(candle, signal_on_bar=True, is_last_bar=is_last_bar)
+                    # signal_on_bar=True guarantees resolve_bar_exit fires (rule 3
+                    # catches whatever rules 1/2 didn't), so event is never None in
+                    # practice — guarded anyway so a status=None trade can never
+                    # reach the output if that invariant is ever broken.
+                    if event is not None:
+                        equity += pos.realized_pnl
+                        trades.append(pos.to_dict(equity))
                 open_positions = []
 
             # Determine SL
@@ -396,7 +407,7 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r):
             # An unusable stop on a stop-using variant rejects the trade instead of
             # resizing it (EXECUTION_MODEL.md §1) — the signal itself still closed
             # any opposite-side positions above; only opening the new one is skipped.
-            pos_size = calc_position_size(equity, c_close, sl_price, new_side)
+            pos_size = calc_position_size(equity, c_close, sl_price, new_side, use_sl)
             if pos_size is None:
                 skipped_unusable_stop += 1
             else:

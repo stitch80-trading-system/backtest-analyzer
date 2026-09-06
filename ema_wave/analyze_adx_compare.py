@@ -49,16 +49,16 @@ def main():
             if nofilter_path.exists():
                 nf_signals = load_signals(nofilter_path)
                 if nf_signals:
-                    nf_trades = run_variant(vname, nf_signals, candles, candle_time_idx)
-                    nf_stats = compute_stats(nf_trades)
+                    nf_trades, _nf_skipped = run_variant(vname, '1d', nf_signals, candles, candle_time_idx)
+                    nf_stats = compute_stats(nf_trades, f'{symbol} {vname} (no filter)')
 
             # ADX filter
             adx_stats = None
             if adx_path.exists():
                 adx_signals = load_signals(adx_path)
                 if adx_signals:
-                    adx_trades = run_variant(vname, adx_signals, candles, candle_time_idx)
-                    adx_stats = compute_stats(adx_trades)
+                    adx_trades, _adx_skipped = run_variant(vname, '1d', adx_signals, candles, candle_time_idx)
+                    adx_stats = compute_stats(adx_trades, f'{symbol} {vname} (ADX filter)')
 
             if nf_stats and adx_stats:
                 delta_sig = adx_stats['total'] - nf_stats['total']
