@@ -202,8 +202,46 @@ sized off the real stop distance.
 Both are CLI flags so Phase 7 can sweep them. Neither value is evidence-backed; they are
 conventional ceilings chosen to make the first portfolio run interpretable.
 
-**Admission order** when several signals fire on the same bar is `(cluster_id, symbol)`,
-ascending — arbitrary, but deterministic so runs reproduce. It is a Phase 7 sweep dimension.
+**Admission order** when several signals fire on the same bar is pluggable
+(`ema_wave/admission.py`'s `order_candidates`), selected by name via `run_portfolio`'s
+`admission_order` parameter / the CLI's `--admission-order`: `alphabetical` | `adx` |
+`trailing-pf` | `stop-distance` | `random`. **Default: `alphabetical`** —
+`(cluster_id, symbol)` ascending, the original rule, unchanged in behaviour. It stays
+the default until the alternatives have been swept and one is chosen on evidence
+(Phase 7) — the published numbers in `docs/reports/2026-09-06-phase6-regression.md`
+depend on this ordering staying reproducible, so do not change the default without
+that sweep.
+
+Every strategy must be **causal**: it may use only information available at or
+before the bar being admitted. This rules out the obvious-looking "fix" of ranking
+by an instrument's full-sample profit factor — a number that good only exists
+because the run has already seen how the trade turns out, i.e. exactly the class of
+defect Phase 6 spent itself eliminating, and it would look like the best strategy of
+the five, which is what makes it dangerous rather than merely wrong. Concretely:
+
+  - `adx` — that symbol's ADX at the signal's own bar, descending (strongest trend
+    first). Safe to precompute over a symbol's ENTIRE series up front despite
+    covering the whole run: ADX is, by construction of the Wilder recurrence, a
+    purely backward-looking function of the bars up to and including the one it is
+    reported for.
+  - `trailing-pf` — that symbol's realized profit factor over its own closed trades
+    so far **in this run**, descending. Causal by construction, not by filtering: the
+    trade list a given admission decision sees is built incrementally, growing only
+    as positions actually close during the walk, never precomputed from the run's
+    final result. A symbol with fewer than `MIN_CLOSED_TRADES` (default 5) closed
+    trades takes a neutral prior and sorts strictly after every symbol that
+    qualifies — so the first bar of a run, where nothing has closed yet, is
+    identical to `alphabetical`.
+  - `stop-distance` — `abs(entry - stop) / entry`, ascending (tightest relative
+    stop, i.e. most R per unit of risk). An intrinsic property of the signal itself;
+    reads no run state.
+  - `random` — a seeded shuffle; the control. If a strategy cannot beat this, it is
+    not a strategy.
+
+Every strategy breaks ties on `(cluster_id, symbol)`, so a run stays reproducible
+regardless of which ordering is chosen. See `admission.py`'s module docstring for
+the full no-lookahead reasoning and `tests/test_admission.py` for the
+`run_portfolio`-driven proof that `trailing-pf` cannot see a trade before it closes.
 
 **A signal rejected by a cap is recorded, not dropped**, with the cap that rejected it. The
 cost of the caps must be measurable, not invisible.

@@ -36,7 +36,11 @@ Scope this module deliberately does NOT cover:
 Imports execution.resolve_bar_exit for the intrabar ordering rule (EXECUTION_MODEL.md
 §1) rather than re-deriving it — that module is the single implementation, per its
 own docstring. Imports analyze.calc_position_size/compute_stats/VARIANTS/
-INITIAL_DEPOSIT/RISK_PCT rather than reimplementing sizing or statistics.
+INITIAL_DEPOSIT/RISK_PCT rather than reimplementing sizing or statistics. Imports
+admission.order_candidates for WHICH ORDER same-bar candidates are admitted in
+(EXECUTION_MODEL.md §5) and indicators.adx_series for that module's 'adx' strategy
+— both pluggable rather than hardcoded, see admission.py's own docstring for the
+no-lookahead contract this delegation exists to keep.
 """
 
 import json
@@ -61,7 +65,9 @@ from analyze import (
 )
 from costs import fee_cost, funding_cost
 from execution import resolve_bar_exit
+import admission
 import dataguards
+import indicators
 import registry
 import report_json
 
@@ -248,17 +254,32 @@ def _close_status(event_reason, pos, new_side):
 # PORTFOLIO ENGINE
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
+def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alphabetical',
+                   admission_seed=0):
     """
     Run every series in `series_inputs` against ONE shared equity (EXECUTION_MODEL.md
     §5). `variant_cfg` is a VARIANTS[name]-shaped dict: `use_sl` and `be_at_r` drive
     the simulation; `multi` is read only to raise if it's truthy (see the module
     docstring's scope note and A1 below).
 
+    `admission_order` picks WHICH of admission.STRATEGIES same-bar candidates are
+    ranked by when a cap binds — 'alphabetical' (today's pre-existing (cluster_id,
+    symbol) rule), 'adx', 'trailing-pf', 'stop-distance' or 'random'; see
+    admission.py for what each does and why every one of them is causal (no
+    lookahead). **The default stays 'alphabetical'.** The published portfolio
+    numbers in docs/reports/2026-09-06-phase6-regression.md were produced with it,
+    and they must stay reproducible until the alternatives have been swept and a
+    default chosen on evidence — do not "tidy" this default without that sweep.
+    `admission_seed` is only read by the 'random' strategy (admission.py's own
+    `ctx.seed`) — exposed here, not on the CLI yet, purely so a caller (a test, or
+    a future Phase 7 sweep script) can vary it; --admission-order's five choices
+    are the only admission-related CLI surface today.
+
     Raises MixedIntervals if series_inputs do not all share one `interval`,
     ProxySeriesNotAllowed if any listing has costs_modelled=False or cluster_id=None,
-    and MultiPositionVariantNotAllowed if variant_cfg['multi'] is truthy — all three
-    checked up front, before any bar is walked.
+    MultiPositionVariantNotAllowed if variant_cfg['multi'] is truthy, and
+    admission.UnknownAdmissionOrder if `admission_order` is not one of
+    admission.STRATEGIES — all four checked up front, before any bar is walked.
 
     Timeline (the order matters and is exactly this, every timestamp):
 
@@ -266,15 +287,31 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
          bar at this timestamp, call execution.resolve_bar_exit exactly as the
          single-name engines do — imported, not reimplemented (EXECUTION_MODEL.md
          §1 is not re-litigated here). A resolved position frees its slot and its
-         net P&L updates equity BEFORE step 2 runs for this same timestamp.
+         net P&L updates equity BEFORE step 2 runs for this same timestamp. Every
+         trade closed here is ALSO appended to `closed_trades_by_symbol`
+         immediately — see the no-lookahead note below.
       2. Then admit new signals. Every series with a signal at this timestamp (and,
          after step 1, no open position — a series whose own signal closed its old
          position via rule 3 above is immediately eligible again, same "close and
-         re-open" convention as the single-name engines) is sorted by
-         (cluster_id, symbol) ascending and admitted in that order, each checked
-         against the CURRENT (already-updated-by-earlier-admissions-this-round)
-         cap state. This ordering is arbitrary but deterministic, so runs reproduce
-         — it is also a Phase 7 sweep dimension.
+         re-open" convention as the single-name engines) is handed to
+         admission.order_candidates (`admission_order` above) and admitted in THAT
+         order, each checked against the CURRENT (already-updated-by-earlier-
+         admissions-this-round) cap state. Under the default 'alphabetical' this is
+         exactly the old hardcoded (cluster_id, symbol) ascending rule — see
+         admission.py for the other four.
+
+         NO LOOKAHEAD (EXECUTION_MODEL.md §5): `admission.AdmissionContext` is built
+         ONCE, below, before this loop starts, from `closed_trades_by_symbol` — a
+         dict this function populates INCREMENTALLY, appending a symbol's trade
+         dict at the exact moment (step 1 above, or step 3/the tail below) that
+         trade closes, never before. Because step 1 for timestamp `t` always runs
+         before step 2's call to order_candidates for that SAME `t`, the dict a
+         'trailing-pf' ranking sees for `t` contains exactly the trades closed at
+         or before `t` and nothing closed later — a same-bar exit legitimately
+         counts (it is honestly known before admission runs), a later one
+         structurally cannot, because the code that would add it has not executed
+         yet. See admission.py's module docstring for the full reasoning and
+         test_admission.py for the run_portfolio-driven proof.
       3. Then close out same-bar orphans (I2, task-final-wave). Any position just
          admitted in step 2 whose own series has no bar after `t` (its entry bar
          IS its series' last bar) is closed right here, at `t` — AFTER every
@@ -285,11 +322,16 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
          when there isn't one), so a position whose series has ended keeps its
          concurrent/cluster slot — and keeps every later admission's position
          sizing off stale equity — until the "close remaining" tail far below
-         finally runs, at the very end of the WHOLE multi-series timeline.
+         finally runs, at the very end of the WHOLE multi-series timeline. (This
+         step also feeds `closed_trades_by_symbol`, same as step 1 — a same-bar
+         orphan close happens strictly AFTER step 2's candidates loop has already
+         decided every admission for `t`, so it can never affect THIS round's
+         ranking, only a later timestamp's.)
 
-    Returns a dict: caps, trades (+'symbol'/'exit_time' per trade, sorted by
-    exit_time with `equity`/`pnl_pct` RE-DERIVED in that order — task-5-6-
-    findings-r1.md C1/I5, task-5-6-findings-r2.md N1), rejected_signals
+    Returns a dict: caps, admission_order (the strategy name actually used — same
+    string this function was called with), trades (+'symbol'/'exit_time' per
+    trade, sorted by exit_time with `equity`/`pnl_pct` RE-DERIVED in that order —
+    task-5-6-findings-r1.md C1/I5, task-5-6-findings-r2.md N1), rejected_signals
     ({time, symbol, side, reason}), equity_curve ({time, equity} at every
     equity change, seeded with {t0, INITIAL_DEPOSIT}, then one point per trade
     built from that same re-derivation — I4/N1), metrics (compute_stats over
@@ -344,6 +386,19 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
             f"(EXECUTION_MODEL.md §0). Only V1-SL/V2-NoSL/V3-BE1R/V4-BE2R may run through here."
         )
 
+    # Checked up front too, same as the three raises above (EXECUTION_MODEL.md
+    # §5): an unrecognised admission_order must fail before any bar is walked,
+    # not silently fall back to 'alphabetical' — admission.order_candidates
+    # would raise this anyway on the first admission round that has candidates,
+    # but a run with no candidates until well into the timeline (or, in
+    # principle, none at all) would otherwise let a typo'd strategy name run
+    # to completion unnoticed.
+    if admission_order not in admission.STRATEGIES:
+        raise admission.UnknownAdmissionOrder(
+            f'{admission_order!r} is not a known admission-order strategy — choose one of: '
+            f'{", ".join(sorted(admission.STRATEGIES))}.'
+        )
+
     # Direct indexing, not .get() (matches analyze.run_variant's cfg['use_sl'] /
     # cfg['be_at_r']): a variant_cfg missing either key is a caller bug and should
     # raise loudly, not silently default be_at_r to "no breakeven" — the same
@@ -361,6 +416,18 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
     # re-deriving it, whether a position it just opened has any bar left in
     # ITS OWN series to ever be resolved against.
     last_time_of = {si.symbol: si.candles[-1]['time'] for si in series_inputs}
+
+    # admission.py's 'adx' strategy: the WHOLE run's ADX series per symbol,
+    # precomputed ONCE, up front, over each symbol's own candles — safe despite
+    # covering the whole run because ADX at time t is a purely backward-looking
+    # function of that symbol's bars up to and including t (indicators.py's own
+    # docstring, admission.py's module docstring). NOT the same kind of thing as
+    # closed_trades_by_symbol below — see that one's comment for why THAT one
+    # must NOT be precomputed this way.
+    adx_by_symbol = {
+        si.symbol: dict(zip((c['time'] for c in si.candles), indicators.adx_series(si.candles)))
+        for si in series_inputs
+    }
 
     all_times = sorted({c['time'] for si in series_inputs for c in si.candles})
 
@@ -383,6 +450,24 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
     cluster_open_count = defaultdict(int)   # cluster_id -> count of open positions
     open_count = 0
 
+    # admission.py's no-lookahead contract, made structural (see run_portfolio's
+    # own docstring and admission.py's module docstring): every symbol starts
+    # with an EMPTY list — not omitted, so a strategy indexes it directly rather
+    # than defaulting a missing key (AdmissionContext's own docstring) — and a
+    # trade dict is appended to its symbol's list ONLY at the two places below
+    # where a position actually closes (step 1's close branch, and
+    # _close_out_at_own_last_bar), never in advance. `admission_ctx` is built
+    # ONCE, here, and handed to admission.order_candidates unchanged every
+    # round below — it stays correct across the whole run because
+    # closed_trades_by_symbol is the SAME dict object mutated in place as the
+    # walk progresses, not a per-round snapshot that could accidentally be
+    # built from the wrong point in time.
+    closed_trades_by_symbol = {si.symbol: [] for si in series_inputs}
+    admission_ctx = admission.AdmissionContext(
+        name=admission_order, adx_by_symbol=adx_by_symbol,
+        closed_trades_by_symbol=closed_trades_by_symbol, seed=admission_seed,
+    )
+
     def _close_out_at_own_last_bar(symbol):
         """
         Close `open_by_symbol[symbol]` at its own series' final candle, status
@@ -402,7 +487,9 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
         pos.close(last_candle['close'], exit_time=last_candle['time'])
         pos.status = 'Open (EOD)'
         equity += pos.realized_pnl
-        trades.append(pos.to_trade_dict(equity))
+        trade_dict = pos.to_trade_dict(equity)
+        trades.append(trade_dict)
+        closed_trades_by_symbol[symbol].append(trade_dict)  # see admission_ctx's own comment above
         del open_by_symbol[symbol]
         open_count -= 1
         cluster_open_count[pos.cluster_id] -= 1
@@ -435,7 +522,14 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
                 # trade dict — see the N1 re-derivation after the final sort,
                 # below, for why (a later "close remaining" tail close can have
                 # an EARLIER exit_time than trades the main loop already closed).
-                trades.append(pos.to_trade_dict(equity))
+                trade_dict = pos.to_trade_dict(equity)
+                trades.append(trade_dict)
+                # Fed to admission_ctx's closed_trades_by_symbol THE MOMENT this
+                # trade closes — BEFORE step 2 (below) admits anything for this
+                # same `t` — which is the whole no-lookahead property
+                # 'trailing-pf' rests on; see run_portfolio's own docstring and
+                # admission.py's module docstring.
+                closed_trades_by_symbol[symbol].append(trade_dict)
 
                 del open_by_symbol[symbol]
                 open_count -= 1
@@ -444,7 +538,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
 
             pos.update_favorable(bar['high'], bar['low'])
 
-        # ── Step 2: admit new signals, (cluster_id, symbol) ascending ──
+        # ── Step 2: admit new signals, in admission_order's order ──
         candidates = []
         for symbol, sigmap in signal_of.items():
             sig = sigmap.get(t)
@@ -459,12 +553,21 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
                 # downstream (calc_position_size would still run) rather than
                 # silently double-opening a series.
                 continue
-            candidates.append((symbol, sig))
+            candidates.append(admission.Candidate(symbol=symbol, cluster_id=listing_of[symbol].cluster_id, sig=sig))
 
-        candidates.sort(key=lambda pair: (listing_of[pair[0]].cluster_id, pair[0]))
+        # admission_ctx was built once, above the main loop, over a
+        # closed_trades_by_symbol dict this SAME function keeps appending to as
+        # positions close (step 1 above, step 3 below) — by the time this line
+        # runs for timestamp `t`, it reflects every trade closed at or before
+        # `t` and nothing later (see run_portfolio's own docstring, "NO
+        # LOOKAHEAD"). Under the default 'alphabetical' this reproduces the old
+        # hardcoded `(cluster_id, symbol)` sort exactly (admission.py's
+        # _alphabetical).
+        candidates = admission.order_candidates(candidates, admission_ctx)
 
         newly_admitted = []  # I2 below: symbols admitted THIS timestamp
-        for symbol, sig in candidates:
+        for cand in candidates:
+            symbol, sig = cand.symbol, cand.sig
             side = sig['signal']
             entry_price = sig['close']
             listing = listing_of[symbol]
@@ -584,6 +687,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
     label = f"Portfolio ({variant_cfg.get('label', 'custom variant')})"
     return {
         'caps': asdict(caps),
+        'admission_order': admission_order,
         'trades': trades,
         'rejected_signals': rejected_signals,
         'equity_curve': equity_curve,
@@ -718,6 +822,13 @@ def main():
                              "to its longest segment with no way to choose otherwise.")
     parser.add_argument('--max-gap-intervals', type=int, default=None, dest='max_gap_intervals',
                         help='G2 override, same semantics as analyze.py --max-gap-intervals.')
+    parser.add_argument('--admission-order', default='alphabetical', dest='admission_order',
+                        choices=list(admission.STRATEGIES.keys()),
+                        help="Same-bar candidate ranking when a cap binds (EXECUTION_MODEL.md §5, "
+                             "admission.py) — default 'alphabetical' is today's pre-existing "
+                             "(cluster_id, symbol) rule, kept as the default until the alternatives "
+                             "have been swept and one is chosen on evidence (Phase 7). The other four "
+                             "are 'adx', 'trailing-pf', 'stop-distance' and 'random'.")
     parser.add_argument('--json-out', default=None, dest='json_out',
                         help='Write the consolidated report (report_json.build_report) to this path.')
     args = parser.parse_args()
@@ -741,9 +852,11 @@ def main():
         series_inputs.extend(sym_series_inputs)
         series_reports.extend(sym_series_reports)
 
-    result = run_portfolio(series_inputs, VARIANTS[args.variant], caps=caps)
+    result = run_portfolio(series_inputs, VARIANTS[args.variant], caps=caps,
+                            admission_order=args.admission_order)
 
-    print(f'Portfolio run — {len(symbols)} symbols @ {args.interval}, variant {args.variant}')
+    print(f'Portfolio run — {len(symbols)} symbols @ {args.interval}, variant {args.variant}, '
+          f'admission order {args.admission_order}')
     print(f'  Caps: {result["caps"]}')
     print(f'  Trades: {len(result["trades"])}   Rejected signals: {len(result["rejected_signals"])}   '
           f'Skipped (unusable stop): {result["skipped_unusable_stop"]}')
@@ -773,6 +886,7 @@ def main():
             caps=caps, initial_deposit=INITIAL_DEPOSIT, risk_pct=RISK_PCT,
             universe_version=None,
             variant=args.variant, symbols=symbols, interval=args.interval,
+            admission_order=args.admission_order,
         )
         with open(args.json_out, 'w') as f:
             json.dump(report, f, indent=2)

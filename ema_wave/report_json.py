@@ -123,7 +123,7 @@ def _caps_dict(caps):
 
 
 def build_run_block(caps, initial_deposit, risk_pct, universe_version=None, git_sha_value=None,
-                     variant=None, symbols=None, interval=None):
+                     variant=None, symbols=None, interval=None, admission_order=None):
     """
     The `run` block (EXECUTION_MODEL.md §6). `git_sha_value`: pass an already-
     resolved value (e.g. from this module's own git_sha()) — None here means
@@ -140,6 +140,12 @@ def build_run_block(caps, initial_deposit, risk_pct, universe_version=None, git_
     two intervals for one symbol; it passes `symbols=[symbol]` but leaves
     `variant`/`interval` None, the same "not applicable, never guessed"
     convention `universe_version` already uses).
+
+    `admission_order` (phase6-followups/admission-brief.md): the
+    admission.STRATEGIES name a portfolio.py run used to rank same-bar
+    candidates (EXECUTION_MODEL.md §5) — same "None, never guessed" convention
+    as `variant`/`symbols`/`interval` for a caller (analyze.py's --json-out
+    run) with no portfolio run, hence no admission ordering, to report.
     """
     return {
         'generated_at': _now_iso(),
@@ -153,6 +159,7 @@ def build_run_block(caps, initial_deposit, risk_pct, universe_version=None, git_
         'variant': variant,
         'symbols': symbols,
         'interval': interval,
+        'admission_order': admission_order,
     }
 
 
@@ -330,6 +337,16 @@ def build_portfolio_block(portfolio_result, variant):
     parsing. `engine_expressible`/`may_gate_capital` come from the SAME
     `_expressibility` formula build_variant_entry uses, with data_source='venue'
     hardcoded for the same reason `metrics['data_source']` is above.
+
+    `admission_order` (phase6-followups/admission-brief.md, EXECUTION_MODEL.md
+    §5): read from `portfolio_result['admission_order']` — every real
+    run_portfolio() call sets this (its own return dict always carries the
+    admission.STRATEGIES name it actually used, even under the 'alphabetical'
+    default), so this is a passthrough, not a new required argument here.
+    `.get(...)`, not direct indexing: unlike `caps`/`trades`/etc. above, a
+    hand-built `portfolio_result` dict (e.g. a test predating this field)
+    should read as "not recorded" (None) rather than KeyError, the same
+    forgiving-of-older-shapes treatment `_caps_dict` already gives `caps`.
     """
     metrics = portfolio_result['metrics']
     if metrics is not None:
@@ -342,6 +359,7 @@ def build_portfolio_block(portfolio_result, variant):
         'variant': variant,
         'engine_expressible': engine_expressible,
         'may_gate_capital': may_gate_capital,
+        'admission_order': portfolio_result.get('admission_order'),
         'caps': _sanitize(portfolio_result['caps']),
         'equity_curve': _sanitize(portfolio_result['equity_curve']),
         'trades': _sanitize(portfolio_result['trades']),
@@ -355,7 +373,8 @@ def build_portfolio_block(portfolio_result, variant):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def build_report(series, caps, initial_deposit, risk_pct, portfolio=None,
-                  universe_version=None, git_sha_value=..., variant=None, symbols=None, interval=None):
+                  universe_version=None, git_sha_value=..., variant=None, symbols=None, interval=None,
+                  admission_order=None):
     """
     The full consolidated object (EXECUTION_MODEL.md §6): `run`, `series[]` (each
     already carrying its own `variants[]` — see build_series_entry), and
@@ -366,8 +385,9 @@ def build_report(series, caps, initial_deposit, risk_pct, portfolio=None,
     real repo); pass an explicit value (including None, to simulate "unavailable")
     to override — see test_report_json.py's git-unavailable case.
 
-    `variant`/`symbols`/`interval` (task-final-wave I1): passed straight through
-    to build_run_block — see its docstring. Kept as this function's own
+    `variant`/`symbols`/`interval`/`admission_order` (task-final-wave I1,
+    phase6-followups/admission-brief.md): passed straight through to
+    build_run_block — see its docstring. Kept as this function's own
     parameters (rather than making a caller build the `run` block itself) so
     every caller keeps assembling the report through this one function.
 
@@ -382,7 +402,8 @@ def build_report(series, caps, initial_deposit, risk_pct, portfolio=None,
 
     report = {
         'run': build_run_block(caps, initial_deposit, risk_pct, universe_version, resolved_git_sha,
-                                variant=variant, symbols=symbols, interval=interval),
+                                variant=variant, symbols=symbols, interval=interval,
+                                admission_order=admission_order),
         'series': _sanitize(series),
     }
     if portfolio is not None:
