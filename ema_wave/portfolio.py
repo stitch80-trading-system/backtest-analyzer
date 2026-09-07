@@ -271,9 +271,10 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
     and they must stay reproducible until the alternatives have been swept and a
     default chosen on evidence — do not "tidy" this default without that sweep.
     `admission_seed` is only read by the 'random' strategy (admission.py's own
-    `ctx.seed`) — exposed here, not on the CLI yet, purely so a caller (a test, or
-    a future Phase 7 sweep script) can vary it; --admission-order's five choices
-    are the only admission-related CLI surface today.
+    `ctx.seed`), which reseeds per bar from (seed, that bar's timestamp) so the
+    control is a genuine per-contest shuffle rather than one fixed permutation
+    reused at every bar. It is exposed both here and as --admission-seed on the
+    CLI, alongside --admission-order's five choices.
 
     Raises MixedIntervals if series_inputs do not all share one `interval`,
     ProxySeriesNotAllowed if any listing has costs_modelled=False or cluster_id=None,
