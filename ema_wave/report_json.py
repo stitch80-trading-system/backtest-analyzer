@@ -343,10 +343,17 @@ def build_portfolio_block(portfolio_result, variant):
     run_portfolio() call sets this (its own return dict always carries the
     admission.STRATEGIES name it actually used, even under the 'alphabetical'
     default), so this is a passthrough, not a new required argument here.
-    `.get(...)`, not direct indexing: unlike `caps`/`trades`/etc. above, a
-    hand-built `portfolio_result` dict (e.g. a test predating this field)
-    should read as "not recorded" (None) rather than KeyError, the same
-    forgiving-of-older-shapes treatment `_caps_dict` already gives `caps`.
+    Direct indexing, not `.get(...)` (admission-findings-r1.md MEDIUM,
+    reversing the original choice here): unlike a truly optional field, this
+    one exists specifically to carry provenance — which ranking produced
+    these trades — and `.get(...)` meant a future refactor that accidentally
+    dropped the key from run_portfolio's return dict would silently emit
+    `"admission_order": null` into a published report with no test failing,
+    losing exactly the provenance the field exists to carry. Same
+    no-silent-defaults treatment as `caps`/`trades`/`rejected_signals`/
+    `metrics` below (and as registry.UnknownListing / costs.UnknownSide /
+    admission.UnknownAdmissionOrder elsewhere in this package): a
+    `portfolio_result` missing it is a caller bug and should raise loudly.
     """
     metrics = portfolio_result['metrics']
     if metrics is not None:
@@ -359,7 +366,7 @@ def build_portfolio_block(portfolio_result, variant):
         'variant': variant,
         'engine_expressible': engine_expressible,
         'may_gate_capital': may_gate_capital,
-        'admission_order': portfolio_result.get('admission_order'),
+        'admission_order': portfolio_result['admission_order'],
         'caps': _sanitize(portfolio_result['caps']),
         'equity_curve': _sanitize(portfolio_result['equity_curve']),
         'trades': _sanitize(portfolio_result['trades']),

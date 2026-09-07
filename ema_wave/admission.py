@@ -59,9 +59,12 @@ Two different mechanisms make the two data-dependent strategies below
     driven proof, and its docstring for the mutation that was used to verify
     the test actually catches a violation of this.
 
-`random` and `stop-distance` read no run state at all (a seed, and the
-signal's own entry/stop) — trivially causal. `alphabetical` reads only
-`cluster_id`/`symbol`, known before the run even starts.
+`random` and `stop-distance` read no run state at all — trivially causal.
+`stop-distance` reads only the signal's own entry/stop. `random` reads a
+seed plus the contested bar's own timestamp (never a future one — see
+_random's own docstring for why the timestamp is folded in at all, HIGH 1 of
+admission-findings-r1.md). `alphabetical` reads only `cluster_id`/`symbol`,
+known before the run even starts.
 
 ═══════════════════════════════════════════════════════════════════════════
 """
@@ -88,6 +91,23 @@ class UnknownAdmissionOrder(Exception):
     than the caller asked for with no error to catch it, the same silent-
     default failure mode registry.UnknownListing / costs.UnknownSide already
     refuse elsewhere in this package.
+    """
+
+
+class StopDistanceRequiresStopLoss(Exception):
+    """
+    Raised by run_portfolio when admission_order='stop-distance' is combined
+    with a variant whose use_sl is False (V2-NoSL) — admission-findings-r1.md
+    LOW. 'stop-distance' ranks candidates by abs(entry - sl_price) / entry,
+    but a no-stop variant never sizes or exits on that quantity at all:
+    analyze.calc_position_size falls back to a flat FALLBACK_SL_PCT of entry
+    when use_sl is False, ignoring sl_price entirely. Silently ranking by a
+    stop the run never actually trades on would produce a plausible-looking
+    but meaningless order — raised instead, up front in run_portfolio (the
+    only place that knows both admission_order and the variant's use_sl at
+    once), the same no-silent-defaults reasoning as UnknownAdmissionOrder
+    above. _stop_distance itself is never touched by this — by construction
+    it is simply never reached for this combination.
     """
 
 
@@ -210,23 +230,43 @@ def _trailing_pf(candidates, ctx):
     """That symbol's realized profit factor over its closed trades so far in
     THIS run, descending — see the module docstring for why
     `ctx.closed_trades_by_symbol` being built incrementally is what makes this
-    causal. A symbol with fewer than MIN_CLOSED_TRADES closed trades takes
-    NEUTRAL_PF_PRIOR and sorts strictly AFTER every symbol that qualifies —
-    not merely at whatever rank 1.0 would occupy numerically (a qualifying
-    symbol can have a real PF below 1.0 and must still outrank a
-    non-qualifying one, since "unproven" is a different, lower kind of
-    priority than "proven mediocre"). The `(0/1, ...)` group split below is
-    what enforces that; NEUTRAL_PF_PRIOR itself is never read by a qualifying
-    comparison. On the very first admission round of a run every symbol has
-    zero closed trades, so every candidate falls into the non-qualifying
-    group and the whole ordering collapses to the (cluster_id, symbol)
-    tie-break — i.e. identical to `alphabetical` — exactly the "first bar of
-    a run" property test_admission.py pins."""
+    causal. THREE priority groups, not two — admission-findings-r1.md LOW:
+
+      0. Qualifies (>= MIN_CLOSED_TRADES closed trades) with a FINITE PF —
+         sorted best-to-worst by -pf.
+      1. Qualifies, but _profit_factor is inf (a real closed record with zero
+         losers so far). A genuine, proven record — ranks above "unproven" —
+         but NOT above a finite PF computed over a real, meaningful sample:
+         before this split existed, 5 wins and no losses outranked a PF of
+         3.0 earned over 200 trades, and — the sharper problem — TWO OR MORE
+         symbols that both happen to have zero losers so far are NUMERICALLY
+         TIED at inf, so they fall through to the (cluster_id, symbol)
+         tie-break — reinstating exactly the alphabetical bias this whole
+         module exists to remove, among the top-ranked group specifically.
+         Demoting inf below every finite PF shrinks that tie down to "two
+         inf-PF symbols contesting the same bar," rather than "any inf-PF
+         symbol coexisting with any finite one."
+      2. Doesn't qualify — NEUTRAL_PF_PRIOR, sorts strictly after every
+         symbol that qualifies (groups 0 and 1) — not merely at whatever rank
+         1.0 would occupy numerically (a qualifying symbol can have a real PF
+         below 1.0 and must still outrank a non-qualifying one, since
+         "unproven" is a different, lower kind of priority than "proven
+         mediocre"). NEUTRAL_PF_PRIOR itself is never read by a qualifying
+         comparison — only the group number is. On the very first admission
+         round of a run every symbol has zero closed trades, so every
+         candidate falls into this group and the whole ordering collapses to
+         the (cluster_id, symbol) tie-break — i.e. identical to
+         `alphabetical` — exactly the "first bar of a run" property
+         test_admission.py pins.
+    """
     def key(c):
         trades = ctx.closed_trades_by_symbol[c.symbol]
-        qualifies = len(trades) >= MIN_CLOSED_TRADES
-        pf = _profit_factor(trades) if qualifies else NEUTRAL_PF_PRIOR
-        return (0 if qualifies else 1, -pf if qualifies else 0.0) + _tie(c)
+        if len(trades) < MIN_CLOSED_TRADES:
+            return (2, 0.0) + _tie(c)
+        pf = _profit_factor(trades)
+        if math.isinf(pf):
+            return (1, 0.0) + _tie(c)
+        return (0, -pf) + _tie(c)
     return sorted(candidates, key=key)
 
 
@@ -237,11 +277,27 @@ def _stop_distance(candidates, ctx):
     genuinely carrying no stop (None) has no distance to rank by and sorts
     after every signal that does, same "usable, then unusable" shape as
     `_adx` above. Reads nothing from `ctx` — the distance is intrinsic to the
-    signal itself."""
+    signal itself.
+
+    Only ever reached when the run's variant has use_sl=True: run_portfolio
+    raises StopDistanceRequiresStopLoss up front for admission_order=
+    'stop-distance' combined with a no-stop variant (admission-findings-r1.md
+    LOW), so this function itself carries no use_sl branch — it is simply
+    never called for that combination.
+
+    `close` is also checked for usability, not just `stop`
+    (admission-findings-r1.md LOW): `close <= 0` is reachable through
+    --allow-nonpositive (G1's override, dataguards.py) and would otherwise
+    either raise ZeroDivisionError (close == 0) — DURING ORDERING, before
+    calc_position_size ever gets a chance to reject the signal cleanly
+    downstream — or silently produce a nonsensical negative "distance" that
+    sorts as if it were the tightest, most desirable stop of all (close < 0).
+    Both failure modes share the same root cause and the same guard."""
     def key(c):
         stop = c.sig['sl_price']
-        usable = stop is not None
-        dist = abs(c.sig['close'] - stop) / c.sig['close'] if usable else 0.0
+        close = c.sig['close']
+        usable = stop is not None and close > 0
+        dist = abs(close - stop) / close if usable else 0.0
         return (0 if usable else 1, dist) + _tie(c)
     return sorted(candidates, key=key)
 
@@ -260,9 +316,48 @@ def _random(candidates, ctx):
     for `alphabetical`) must shuffle to the SAME result under the same seed,
     and random.Random.shuffle's swap sequence depends on the list's starting
     order, not just the seed — sorting first is what makes "same seed -> same
-    order" independent of how `candidates` was built."""
+    order" independent of how `candidates` was built.
+
+    The RNG is reseeded FRESH ON EVERY CALL, from `(ctx.seed, this bar's own
+    timestamp)` — NOT from `ctx.seed` alone (admission-findings-r1.md HIGH 1).
+    A bare `random.Random(ctx.seed)` makes the permutation a pure function of
+    `(seed, n)`, applied IDENTICALLY at every admission round of the whole
+    run — at n=2 (the arity that governs any max_concurrent_positions=1
+    contest between exactly two candidates) that permutation is either
+    [0, 1] or [1, 0], so ONE of the two candidates would win literally EVERY
+    n=2 contest for the entire run, making 'random' silently identical to
+    `alphabetical` at that arity — the reviewer confirmed this bit-for-bit
+    against the repo's own fixture at the default seed. Folding in the bar's
+    own timestamp (already-known, already-causal — it's the contested bar
+    itself, not a future one) makes the shuffle vary round to round instead
+    of being pinned for the whole run. `canonical[0]` (not `candidates[0]`)
+    is used for the timestamp so it does not depend on `candidates`' own
+    input order either — every candidate in one call shares the same bar
+    time by construction (run_portfolio only ever calls order_candidates
+    once per timestamp, over that timestamp's own signals), so which
+    candidate happens to be first is irrelevant to the VALUE read, only to
+    whether reading it is order-independent.
+
+    Combined into a STRING, not a raw tuple: random.Random() only accepts
+    None/int/float/str/bytes/bytearray as a seed (a bare tuple raises
+    TypeError) — a str seed is hashed internally via SHA-512
+    (cpython's random.Random.seed, version=2), which is deterministic across
+    interpreter runs/processes regardless of PYTHONHASHSEED, unlike Python's
+    built-in hash() for the same tuple — so "same seed, same bar -> same
+    order" stays fully reproducible on a different machine or a different day,
+    not merely within one process.
+
+    Guarded for an EMPTY `candidates` (routine — most bars admit no
+    candidates at all, and order_candidates is still called unconditionally
+    every round): with nothing to shuffle there is no bar timestamp to read
+    either, and shuffling `[]` is a no-op regardless of how the RNG would
+    have been seeded.
+    """
     canonical = sorted(candidates, key=_tie)
-    random.Random(ctx.seed).shuffle(canonical)
+    if not canonical:
+        return canonical
+    per_bar_seed = f'{ctx.seed}:{canonical[0].sig["time"]!r}'
+    random.Random(per_bar_seed).shuffle(canonical)
     return canonical
 
 

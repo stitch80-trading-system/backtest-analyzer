@@ -102,6 +102,39 @@ def test_adx_values_pinned_against_a_small_hard_coded_fixture():
         assert values[idx] == expected, f'index {idx}: got {values[idx]!r}, pinned {expected!r}'
 
 
+def test_adx_series_is_prefix_invariant_no_bar_ever_depends_on_a_later_one():
+    """
+    HIGH 2 (admission-findings-r1.md): admission.py's 'adx' strategy depends
+    on out[i] never depending on any bar after i — its own module docstring
+    states this is WHY precomputing a symbol's whole series up front is safe.
+    That property was previously only trusted via the Wilder recurrence's own
+    structure (and the warmup-length tests above, which pin specific indices
+    against one fixture) — never checked directly, across an ENTIRE series,
+    against the function's own un-truncated output. Checked here: for every
+    prefix length i+1, computing adx_series from scratch on JUST that prefix
+    must agree with index i of the value computed from the full series.
+
+    This test is the reason ANY forward dependency inside adx_series itself
+    would be caught (see admission-report.md's Fix round 1 for the mutation
+    used to verify that — a synthetic one-line change inside adx_series that
+    reads one bar ahead, since the function has no such dependency today to
+    exploit). It is a DIFFERENT gap from the one HIGH 2 primarily flags,
+    which was portfolio.py's OWN WIRING around this already-causal function
+    (see test_admission.py's test_adx_wiring_through_run_portfolio_uses_the_
+    candidates_own_bar_not_the_next_one) — this test cannot catch that one,
+    since the wiring bug lives entirely in portfolio.py, not here.
+    """
+    candles = _wiggle_candles(40)
+    full = adx_series(candles)
+    for i in range(len(candles)):
+        prefix_value = adx_series(candles[:i + 1])[i]
+        full_value = full[i]
+        if math.isnan(full_value):
+            assert math.isnan(prefix_value), f'index {i}: prefix={prefix_value!r}, full={full_value!r}'
+        else:
+            assert prefix_value == full_value, f'index {i}: prefix={prefix_value!r}, full={full_value!r}'
+
+
 def test_adx_series_is_deterministic_same_input_same_output():
     """Pure function of `candles` — no hidden state carried between calls.
     math.isclose(nan_ok=True) needed even for identical calls: NaN != NaN

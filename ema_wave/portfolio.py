@@ -277,9 +277,13 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
 
     Raises MixedIntervals if series_inputs do not all share one `interval`,
     ProxySeriesNotAllowed if any listing has costs_modelled=False or cluster_id=None,
-    MultiPositionVariantNotAllowed if variant_cfg['multi'] is truthy, and
+    MultiPositionVariantNotAllowed if variant_cfg['multi'] is truthy,
     admission.UnknownAdmissionOrder if `admission_order` is not one of
-    admission.STRATEGIES — all four checked up front, before any bar is walked.
+    admission.STRATEGIES, and admission.StopDistanceRequiresStopLoss if
+    `admission_order='stop-distance'` is combined with a variant whose
+    use_sl is False (admission-findings-r1.md LOW — 'stop-distance' ranks by
+    a stop distance V2-NoSL never actually trades on) — all five checked up
+    front, before any bar is walked.
 
     Timeline (the order matters and is exactly this, every timestamp):
 
@@ -397,6 +401,22 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
         raise admission.UnknownAdmissionOrder(
             f'{admission_order!r} is not a known admission-order strategy — choose one of: '
             f'{", ".join(sorted(admission.STRATEGIES))}.'
+        )
+
+    # admission-findings-r1.md LOW: 'stop-distance' ranks candidates by
+    # abs(entry - sl_price) / entry, but a use_sl=False variant (V2-NoSL)
+    # never sizes or exits on that quantity at all — calc_position_size falls
+    # back to a flat FALLBACK_SL_PCT of entry, ignoring sl_price entirely, for
+    # EVERY candidate, uniformly. Checked here (not inside admission.py's
+    # _stop_distance) because run_portfolio is the only place that knows both
+    # admission_order and variant_cfg['use_sl'] at once — same up-front,
+    # before-any-bar-is-walked treatment as the four checks above.
+    if admission_order == 'stop-distance' and not variant_cfg['use_sl']:
+        raise admission.StopDistanceRequiresStopLoss(
+            f"admission_order='stop-distance' ranks candidates by their stop distance, but "
+            f"variant_cfg (label={variant_cfg.get('label')!r}) has use_sl=False — "
+            f"calc_position_size ignores sl_price entirely for a no-stop variant, so ranking by "
+            f"it would silently order candidates by a quantity this run never actually trades on."
         )
 
     # Direct indexing, not .get() (matches analyze.run_variant's cfg['use_sl'] /
@@ -829,6 +849,12 @@ def main():
                              "(cluster_id, symbol) rule, kept as the default until the alternatives "
                              "have been swept and one is chosen on evidence (Phase 7). The other four "
                              "are 'adx', 'trailing-pf', 'stop-distance' and 'random'.")
+    parser.add_argument('--admission-seed', type=int, default=0, dest='admission_seed',
+                        help="Seed for admission_order='random' (admission.py's own ctx.seed) — "
+                             "ignored by the other four strategies. run_portfolio's own "
+                             "admission_seed parameter already accepted this (admission-brief.md); "
+                             "it just wasn't reachable from the CLI (admission-findings-r1.md LOW), "
+                             "so the only 'random' a CLI user could ever run was seed 0.")
     parser.add_argument('--json-out', default=None, dest='json_out',
                         help='Write the consolidated report (report_json.build_report) to this path.')
     args = parser.parse_args()
@@ -853,10 +879,10 @@ def main():
         series_reports.extend(sym_series_reports)
 
     result = run_portfolio(series_inputs, VARIANTS[args.variant], caps=caps,
-                            admission_order=args.admission_order)
+                            admission_order=args.admission_order, admission_seed=args.admission_seed)
 
     print(f'Portfolio run — {len(symbols)} symbols @ {args.interval}, variant {args.variant}, '
-          f'admission order {args.admission_order}')
+          f'admission order {args.admission_order} (seed {args.admission_seed})')
     print(f'  Caps: {result["caps"]}')
     print(f'  Trades: {len(result["trades"])}   Rejected signals: {len(result["rejected_signals"])}   '
           f'Skipped (unusable stop): {result["skipped_unusable_stop"]}')

@@ -6,6 +6,8 @@ EXECUTION_MODEL.md §6, task-5-6-brief.md.
 import json
 from datetime import datetime
 
+import pytest
+
 import report_json
 from analyze import VARIANTS, compute_stats
 from dataguards import RepairReport, Segment
@@ -198,6 +200,81 @@ def test_build_report_threads_variant_symbols_interval_into_the_run_block():
     assert report['run']['variant'] == 'V1-SL'
     assert report['run']['symbols'] == ['BTCUSDT']
     assert report['run']['interval'] == '4h'
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# admission_order — MEDIUM (admission-findings-r1.md): this field had NO
+# coverage at all in this file, so a future refactor that dropped it from
+# either block would emit "admission_order": null into a published report
+# with no test failing.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_build_run_block_carries_admission_order():
+    run = report_json.build_run_block(
+        Caps(), initial_deposit=100_000.0, risk_pct=0.01, admission_order='trailing-pf')
+    assert run['admission_order'] == 'trailing-pf'
+
+
+def test_build_run_block_admission_order_defaults_to_none():
+    """analyze.py's --json-out run has no portfolio run, hence no admission
+    ordering, to report — same "None, never guessed" convention as
+    variant/symbols/interval above."""
+    run = report_json.build_run_block(Caps(), initial_deposit=100_000.0, risk_pct=0.01)
+    assert run['admission_order'] is None
+
+
+def test_build_report_threads_admission_order_into_the_run_block():
+    """build_report must actually forward this to build_run_block too, same
+    requirement as variant/symbols/interval above."""
+    report = report_json.build_report(
+        series=[], caps=Caps(), initial_deposit=100_000.0, risk_pct=0.01,
+        admission_order='adx', git_sha_value=None,
+    )
+    assert report['run']['admission_order'] == 'adx'
+
+
+def test_portfolio_block_carries_the_admission_order_a_real_run_portfolio_call_used():
+    """Through build_portfolio_block, off a REAL run_portfolio() return dict —
+    not a hand-built one — with a non-default admission_order, so this would
+    fail if the field were ever silently dropped somewhere along that path."""
+    listing = Listing(underlying='AAA', venue='binance', wire_symbol='AAA', family='crypto',
+                       cluster_id='c1', fee_bps=0.0, funding_apr=0.0, funding_sd=1.0,
+                       is_primary=True, costs_modelled=True)
+    t0, t1 = datetime(2024, 1, 1), datetime(2024, 1, 2)
+    signals = [{'time': t0, 'signal': 'BUY', 'signal_type': 'TEST', 'close': 100.0,
+                'sl_price': 90.0, 'sl_strategy': 'ATR_OFFSET', 'sl_pct': None}]
+    candles = [
+        {'time': t0, 'open': 100.0, 'high': 101.0, 'low': 99.0, 'close': 100.0},
+        {'time': t1, 'open': 100.0, 'high': 105.0, 'low': 98.0, 'close': 103.0},
+    ]
+    series_inputs = [SeriesInput('AAA', '4h', listing, signals, candles)]
+    portfolio_result = run_portfolio(series_inputs, VARIANTS['V1-SL'], admission_order='random', admission_seed=7)
+
+    block = report_json.build_portfolio_block(portfolio_result, variant='V1-SL')
+
+    assert block['admission_order'] == 'random'
+    json.dumps(block)  # still round-trips
+
+
+def test_build_portfolio_block_raises_if_admission_order_key_is_missing():
+    """
+    MEDIUM (admission-findings-r1.md): admission_order used to be read via
+    portfolio_result.get('admission_order') — forgiving of a caller missing
+    the key, which means a future refactor that silently dropped the key
+    from run_portfolio's return dict would emit 'admission_order': null into
+    a published report with NO test failing. Direct indexing now, matching
+    every other field build_portfolio_block reads off portfolio_result
+    (caps/trades/rejected_signals/metrics below) — a portfolio_result
+    missing it is a caller bug and should raise loudly, the same
+    no-silent-defaults convention this package already applies elsewhere.
+    """
+    portfolio_result = {
+        'caps': {'max_concurrent_positions': 1, 'max_positions_per_cluster': 1},
+        'trades': [], 'rejected_signals': [], 'equity_curve': [], 'metrics': None,
+        # no 'admission_order' key
+    }
+    with pytest.raises(KeyError):
+        report_json.build_portfolio_block(portfolio_result, variant='V1-SL')
 
 
 def test_portfolio_metrics_carries_data_source_venue():

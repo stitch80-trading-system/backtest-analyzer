@@ -19,11 +19,13 @@ import pytest
 
 from conftest import bar, signal
 
+import admission
 from admission import (
     MIN_CLOSED_TRADES,
     STRATEGIES,
     AdmissionContext,
     Candidate,
+    StopDistanceRequiresStopLoss,
     UnknownAdmissionOrder,
     order_candidates,
 )
@@ -89,18 +91,149 @@ def test_adx_nan_sorts_after_every_real_value_then_ties_break_alphabetically():
     assert [c.symbol for c in ordered] == ['CCC', 'AAA', 'BBB']
 
 
+# The two tests above call order_candidates directly against a hand-built
+# adx_by_symbol dict — they cannot catch a bug in portfolio.py's OWN wiring
+# of that dict (HIGH 2, admission-findings-r1.md): the reviewer shifted
+# EVERY symbol's admission-time ADX one bar into the future (`indicators.
+# adx_series(si.candles)[1:] + [float('nan')]`, in place of the correct
+# zip) — unambiguous lookahead — and all 235 tests still passed, because
+# nothing drove admission_order='adx' through a real run_portfolio() call.
+# The fixtures below build that real, run_portfolio-driven proof.
+
+def _monotonic_uptrend_candles(n, start_time=0, start_price=100.0):
+    """A candle series with a clean, unbroken uptrend on every bar — same
+    shape as test_indicators.py's own ADX-saturation fixture. adx_series'
+    warmup length is POSITIONAL, not data-dependent (structurally NaN through
+    index 26, first real value at index 27, for period=14, regardless of the
+    specific OHLC values — test_indicators.py's own test_first_bar_is_always_
+    nan_regardless_of_series_length makes the same "positional, not
+    data-dependent" point for index 0), so this deterministically produces a
+    candidate whose OWN ADX is NaN (unusable) at its own bar 26 and 'spikes'
+    to the maximum possible real value (100.0, saturation — test_indicators.
+    py's test_monotonic_uptrend_saturates_adx_at_100 pins the identical
+    formula hitting exactly 100.0 at index 27) one bar later, at bar 27."""
+    candles = []
+    price = start_price
+    for i in range(n):
+        o = price
+        h = price + 2.0
+        l = price - 0.5
+        c = price + 1.5
+        candles.append({'time': start_time + i, 'open': o, 'high': h, 'low': l, 'close': c})
+        price = c
+    return candles
+
+
+def _wiggle_candles_with_long_history(n, start_time):
+    """A small, deterministic, non-monotonic OHLC generator — same period-6
+    delta-cycle formula as test_indicators.py's own _wiggle_candles (a local
+    copy, not a cross-file import, so this file stays self-contained). Used
+    with a large `n` and a very negative `start_time` to give a symbol a long
+    ADX history that is already fully warmed up (and, because it is NOT
+    monotonic, settled at a real value clearly below the 100.0 saturation
+    ceiling — a second monotonic series would also settle at 100.0 and TIE
+    with the spike fixture above instead of losing to it)."""
+    candles = []
+    price = 100.0
+    for i in range(n):
+        delta = ((i * 7) % 6) - 2
+        o = price
+        c = price + delta
+        h = max(o, c) + 1.0
+        l = min(o, c) - 1.0
+        candles.append({'time': start_time + i, 'open': o, 'high': h, 'low': l, 'close': c})
+        price = c
+    return candles
+
+
+def test_adx_wiring_through_run_portfolio_uses_the_candidates_own_bar_not_the_next_one():
+    """
+    HIGH 2 (admission-findings-r1.md): the run_portfolio-driven proof the two
+    tests above cannot provide.
+
+    AAAA's ADX is NaN through its own bar 26 (unusable — structurally, by
+    position, not by data) and 'spikes' to 100.0 (saturation) at bar 27, ONE
+    BAR LATER. ZZZZ has a long prior history (warmed up decades of bars
+    before this contest, in candle-count terms) and a real, stable, clearly
+    sub-100 ADX (~71-72) at both 26 and 27 — verified directly against
+    indicators.adx_series before writing this fixture. Both fire their only
+    signal at the SAME contested bar, t=26, under a cap of 1. V2-NoSL (no
+    real stop needed) keeps the fixture focused on admission ordering, not
+    sizing.
+
+    Causally correct: AAAA's OWN bar-26 value is NaN — unusable, sorts last
+    regardless of ZZZZ's value (admission.py's "usable, then unusable, both
+    then tie-broken" shape, same as every other data-dependent strategy) —
+    so AAAA LOSES the contest and ZZZZ is admitted. Names/clusters are
+    chosen so `alphabetical` would pick the OPPOSITE (AAAA over ZZZZ),
+    proving 'adx' itself is doing the work, not tie-break agreeing by luck.
+
+    Under the exact mutation this test is built to catch (portfolio.py's zip
+    shifted so every symbol's admission-time value is read from index i+1
+    instead of i), AAAA's bar-26 lookup would instead read its OWN bar-27
+    value, 100.0 — comfortably above ZZZZ's ~71-72 at either bar — and AAAA
+    would WRONGLY win. See admission-report.md's Fix round 1 section for
+    that mutation applied for real and its actual (failing) output.
+    """
+    aaaa_candles = _monotonic_uptrend_candles(30, start_time=0)
+    zzzz_candles = _wiggle_candles_with_long_history(130, start_time=-100)
+
+    aaaa_signals = [signal(26, 'BUY', close=aaaa_candles[26]['close'], sl=None)]
+    zzzz_signals = [signal(26, 'SELL', close=zzzz_candles[126]['close'], sl=None)]
+    assert zzzz_candles[126]['time'] == 26  # sanity: the contested bar really is index 126 for ZZZZ
+
+    series_inputs = [
+        SeriesInput('AAAA', '4h', _listing('AAAA', 'aa'), aaaa_signals, aaaa_candles),  # alphabetical winner
+        SeriesInput('ZZZZ', '4h', _listing('ZZZZ', 'zz'), zzzz_signals, zzzz_candles),  # alphabetical loser
+    ]
+    caps = Caps(max_concurrent_positions=1, max_positions_per_cluster=10)
+
+    result = run_portfolio(series_inputs, VARIANTS['V2-NoSL'], caps=caps, admission_order='adx')
+
+    assert result['rejected_signals'] == [
+        {'time': 26, 'symbol': 'AAAA', 'side': 'BUY', 'reason': 'max_concurrent_positions'}
+    ]
+    assert any(t['time'] == 26 and t['symbol'] == 'ZZZZ' for t in result['trades'])
+    assert not any(t['time'] == 26 and t['symbol'] == 'AAAA' for t in result['trades'])
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # trailing-pf — descending realized PF, neutral prior for the under-qualified
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_trailing_pf_orders_descending_by_realized_pf_among_qualifying_symbols():
+    """Both records are FINITE PF (deliberately, not the degenerate zero-
+    losers/inf case — that has its own dedicated test below, LOW of
+    admission-findings-r1.md, since inf sorts as its own group now and would
+    not exercise the -pf numeric ordering this test is actually about)."""
     candidates = [_cand('AAA', 'a'), _cand('BBB', 'a')]
     closed = {
-        'AAA': _trades(-10, -10, -10, -10, -10),   # 5 losers -> pf = 0.0
-        'BBB': _trades(10, 10, 10, 10, 10),         # 5 winners -> pf = inf
+        'AAA': _trades(-10, -10, -10, -10, -10),         # 5 losers -> pf = 0.0
+        'BBB': _trades(10, 10, 10, 10, -5),               # 4 winners, 1 loser -> pf = 40/5 = 8.0 (finite)
     }
     ordered = order_candidates(candidates, _ctx('trailing-pf', closed_trades_by_symbol=closed))
     assert [c.symbol for c in ordered] == ['BBB', 'AAA']
+
+
+def test_trailing_pf_zero_losers_ranks_below_a_real_finite_pf_even_a_mediocre_one():
+    """
+    LOW (admission-findings-r1.md): _profit_factor returns inf for a
+    zero-loser record — before this fix, 5 wins and no losses outranked a
+    real PF of 3.0 earned over 200 trades, and note the sharper irony: TWO OR
+    MORE symbols that both happen to have zero losers so far are NUMERICALLY
+    TIED at inf, so they fall through to the (cluster_id, symbol) tie-break —
+    reinstating exactly the alphabetical bias this whole module exists to
+    remove, among the top-ranked group specifically. AAA has a real, only
+    MEDIOCRE, but FINITE PF (1.2); BBB has zero losers (inf) from fewer
+    trades. AAA — the proven, if unremarkable, record — must still win.
+    """
+    candidates = [_cand('AAA', 'a'), _cand('BBB', 'b')]
+    closed = {
+        'AAA': _trades(20, 20, 20, -25, -25),   # 5 trades, pf = 60/50 = 1.2 (finite, mediocre)
+        'BBB': _trades(10, 10, 10, 10, 10),     # 5 winners, zero losers -> pf = inf
+    }
+    ordered = order_candidates(candidates, _ctx('trailing-pf', closed_trades_by_symbol=closed))
+    assert [c.symbol for c in ordered] == ['AAA', 'BBB']
 
 
 def test_trailing_pf_neutral_prior_sorts_after_every_qualifying_symbol_even_a_bad_one():
@@ -156,6 +289,52 @@ def test_stop_distance_missing_stop_sorts_after_every_usable_one():
     assert [c.symbol for c in ordered] == ['BBB', 'AAA']
 
 
+def test_stop_distance_non_positive_close_sorts_last_instead_of_raising():
+    """
+    LOW (admission-findings-r1.md): abs(close - stop) / close used to raise
+    ZeroDivisionError for close == 0 — reachable through --allow-nonpositive
+    (G1's override, dataguards.py) — and it fired DURING ORDERING, before
+    calc_position_size ever got a chance to reject the signal cleanly
+    downstream. A negative close is just as reachable through the same
+    override and, left unguarded, would silently produce a NEGATIVE
+    "distance" that sorts as if it were the tightest, most desirable stop of
+    all — a wrong-but-non-crashing failure mode, arguably worse. Both close
+    <= 0 cases now sort last, same "usable, then unusable" shape as a
+    missing stop — no crash, no false-tightest ranking.
+    """
+    candidates = [
+        Candidate('AAA', 'a', signal(0, 'BUY', close=0.0, sl=90.0)),     # would ZeroDivisionError
+        Candidate('CCC', 'a', signal(0, 'BUY', close=-5.0, sl=90.0)),    # would falsely rank "tightest"
+        Candidate('BBB', 'a', signal(0, 'BUY', close=100.0, sl=95.0)),   # normal, usable
+    ]
+    ordered = order_candidates(candidates, _ctx('stop-distance'))  # must not raise
+    assert [c.symbol for c in ordered] == ['BBB', 'AAA', 'CCC']  # AAA before CCC: tie-break, both unusable
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# stop-distance × a no-stop variant — run_portfolio raises rather than
+# silently ranking on a quantity the run never actually trades on
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_run_portfolio_raises_for_stop_distance_combined_with_a_no_stop_variant():
+    """
+    LOW (admission-findings-r1.md): 'stop-distance' ranks by
+    abs(entry - sl_price) / entry — a quantity V2-NoSL (use_sl=False) never
+    actually sizes or exits on (calc_position_size falls back to a flat
+    FALLBACK_SL_PCT of entry for every candidate, uniformly, ignoring
+    sl_price entirely). Silently ranking by a stop the run doesn't trade on
+    would look plausible and be meaningless — raised instead, checked up
+    front like the other admission/portfolio invariants, before any bar is
+    walked.
+    """
+    series_inputs = [
+        SeriesInput('AAA', '4h', _listing('AAA', 'c1'),
+                    [signal(0, 'BUY', close=100, sl=90)], [bar(0, o=100, h=101, l=99, c=100)]),
+    ]
+    with pytest.raises(StopDistanceRequiresStopLoss):
+        run_portfolio(series_inputs, VARIANTS['V2-NoSL'], admission_order='stop-distance')
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # random — the seeded-shuffle control
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -186,6 +365,60 @@ def test_random_is_independent_of_input_list_order_given_the_same_seed():
     order1 = [x.symbol for x in order_candidates([a, b, c], _ctx('random', seed=7))]
     order2 = [x.symbol for x in order_candidates([c, a, b], _ctx('random', seed=7))]
     assert order1 == order2
+
+
+def test_random_diverges_from_alphabetical_over_a_multi_bar_run_at_n_equals_2():
+    """
+    HIGH 1 (admission-findings-r1.md): n=2 was the silently degenerate case.
+    A bare `random.Random(ctx.seed)` reseeded IDENTICALLY at every admission
+    round makes the shuffle a pure function of (seed, n) — at n=2 that is
+    either [0, 1] or [1, 0], so ONE candidate (the (cluster_id, symbol)-first
+    one, under the old code) would win literally EVERY n=2 contest for the
+    whole run: 'random' was silently identical to `alphabetical` at exactly
+    the arity a max_concurrent_positions=1 cap contest actually has. Existing
+    coverage above missed this entirely — every other `random` test uses
+    n=4 or n=6, and none of them vary the bar across multiple calls.
+
+    This drives order_candidates across 20 DIFFERENT bar times with the SAME
+    two candidates and the SAME seed and asserts the winner is not the same
+    symbol every single time. Under the pre-fix implementation this fails:
+    AAA (the tie-break-first candidate) wins all 20 rounds, identically to
+    `alphabetical` — see admission-report.md's Fix round 1 for that mutation
+    and its real (failing) output.
+    """
+    winners = []
+    for t in range(20):
+        candidates = [_cand('AAA', 'a', time=t), _cand('BBB', 'b', time=t)]
+        ordered = order_candidates(candidates, _ctx('random', seed=0))
+        winners.append(ordered[0].symbol)
+
+    assert len(set(winners)) > 1  # not every bar picked the same symbol
+
+    alphabetical_winner = order_candidates(
+        [_cand('AAA', 'a', time=0), _cand('BBB', 'b', time=0)], _ctx('alphabetical'))[0].symbol
+    assert winners != [alphabetical_winner] * len(winners)  # not silently `alphabetical` in disguise
+
+
+def test_random_same_seed_and_bar_still_gives_the_same_order_twice():
+    """The per-bar reseed (HIGH 1's fix) must not break determinism WITHIN one
+    bar: same seed, same candidates, same (implicit, shared) bar time, called
+    twice, still gives the same order — same property as
+    test_random_same_seed_gives_the_same_order_twice above, pinned separately
+    here because that one predates the per-bar reseed and would not, on its
+    own, catch a fix that reseeded from e.g. wall-clock time instead."""
+    candidates = [_cand('AAA', 'a', time=42), _cand('BBB', 'b', time=42), _cand('CCC', 'c', time=42)]
+    order1 = [c.symbol for c in order_candidates(list(candidates), _ctx('random', seed=5))]
+    order2 = [c.symbol for c in order_candidates(list(candidates), _ctx('random', seed=5))]
+    assert order1 == order2
+
+
+def test_random_with_no_candidates_does_not_raise():
+    """Routine, not an edge case: most bars of a real run admit no candidates
+    at all, and run_portfolio calls order_candidates unconditionally every
+    round regardless. The per-bar reseed reads the first candidate's own bar
+    time (HIGH 1's fix) — this pins that an empty candidate list is guarded
+    before that read, not just that shuffling `[]` happens to no-op."""
+    assert order_candidates([], _ctx('random', seed=0)) == []
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -388,3 +621,61 @@ def test_the_same_scenario_under_alphabetical_makes_the_opposite_wrong_choice():
     ]
     aaaa_trades = [t for t in result['trades'] if t['symbol'] == 'AAAA']
     assert any(t['time'] == 96 for t in aaaa_trades)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# HIGH 3 (admission-findings-r1.md): the winner-based assertions above pass
+# whenever a leak happens NOT to flip the winner — which is exactly what the
+# reviewer's subtler mutation did (a whole-series precompute filtered by
+# ENTRY time rather than exit time: it leaks two unfinished outcomes into the
+# t=96 ranking, but they happen to land as another AAAA loss and another
+# ZZZZ win, so the winner doesn't change and the full suite still passed).
+# "Exactly one failure across 235 tests" proved the earlier test was
+# specific, not that it was sensitive. The fix: assert what 'trailing-pf'
+# actually SAW at t=96 (the composition of ctx.closed_trades_by_symbol),
+# not just what it concluded from it — a leak that doesn't flip the winner
+# still shows up here.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_trailing_pf_context_at_the_contested_bar_sees_exactly_the_trades_closed_by_then(monkeypatch):
+    """
+    Spies on admission.order_candidates to snapshot ctx.closed_trades_by_
+    symbol at the exact moment it is called for the t=96 contest (reusing
+    _no_lookahead_series_inputs — the same fixture the winner-based test
+    above uses, where AAAA and ZZZZ each independently earn exactly 5 closed
+    trades before t=96). Asserts the SNAPSHOT, not the outcome: both symbols'
+    visible history must be exactly 5 trades, every one closed at or before
+    96 — the composition-level property a winner-based assertion cannot see
+    a leak in, because it never inspects the ranking's own input.
+    """
+    caps = Caps(max_concurrent_positions=1, max_positions_per_cluster=10)
+    series_inputs = _no_lookahead_series_inputs()
+
+    seen = {}
+    real_order_candidates = admission.order_candidates
+
+    def _spy(candidates, ctx):
+        if ctx.name == 'trailing-pf' and any(c.sig['time'] == 96 for c in candidates):
+            # Snapshot NOW: closed_trades_by_symbol is the SAME dict object,
+            # mutated in place for the rest of the run — a bare reference
+            # captured here would silently pick up trades closed AFTER t=96
+            # too. Only a copy taken at THIS exact call proves what
+            # 'trailing-pf' actually saw when it ranked t=96's contest.
+            seen['AAAA'] = list(ctx.closed_trades_by_symbol['AAAA'])
+            seen['ZZZZ'] = list(ctx.closed_trades_by_symbol['ZZZZ'])
+        return real_order_candidates(candidates, ctx)
+
+    # portfolio.py calls admission.order_candidates through its OWN `import
+    # admission` — the same module object this file's `import admission`
+    # refers to (Python caches modules in sys.modules), so patching the
+    # attribute here is what actually intercepts run_portfolio's call, not a
+    # separate, disconnected copy of the function.
+    monkeypatch.setattr(admission, 'order_candidates', _spy)
+
+    run_portfolio(series_inputs, VARIANTS['V1-SL'], caps=caps, admission_order='trailing-pf')
+
+    assert seen.keys() == {'AAAA', 'ZZZZ'}  # the spy actually fired at the t=96 admission round
+    for symbol in ('AAAA', 'ZZZZ'):
+        trades = seen[symbol]
+        assert len(trades) == 5
+        assert all(t['exit_time'] <= 96 for t in trades)
