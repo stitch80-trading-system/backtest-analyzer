@@ -61,6 +61,49 @@ def test_regression_6_3_gap_fills_at_the_open_not_the_stop():
     assert skipped == 0
 
 
+def test_i4_signal_in_a_gap_not_present_in_candles_does_not_close_the_position():
+    """
+    I4 (task-final-wave): a signal whose own bar is absent from `candles` (the
+    G2-segmented case — its bar fell inside a discarded gap) must NOT close
+    the position at the next available bar. Before the fix,
+    `c['time'] >= next_sig_time` treated the first LATER bar as if the
+    reversal fired there; now the position simply stays open past it, the
+    same way run_multi_position/portfolio.py already index signals by exact
+    bar time. Here the SELL signal's own bar (t=2) is missing from `candles`
+    entirely (as if G2 discarded it) — the position must survive to the
+    real last bar (t=3) and close via the ordinary EOD path, not "Closed by
+    opposite signal".
+
+    Mutation-verified: reverting `signal_on_bar` to `c['time'] >=
+    next_sig_time` makes this test fail — the BUY closes at bar t=3 with
+    status 'Closed by opposite signal' instead of 'Open (EOD)' (same
+    close_price either way, since bar t=3 is also the series' last bar, so
+    only `status` distinguishes the two code paths).
+    """
+    signals = [
+        signal(0, 'BUY', close=100, sl=90),
+        signal(2, 'SELL', close=105, sl=120),  # t=2's own bar is MISSING from candles below
+    ]
+    candles = [
+        bar(0, o=100, h=101, l=99, c=100),   # entry bar
+        bar(1, o=100, h=102, l=98, c=101),   # quiet
+        # bar at t=2 absent (as if discarded by G2) — jumps straight to t=3
+        bar(3, o=101, h=103, l=99, c=102),   # last bar; the SELL signal's own bar never existed
+    ]
+    candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
+
+    trades, skipped = run_single_position(signals, candles, candle_time_idx, use_sl=True, be_at_r=None,
+                                           listing=NO_COST_LISTING, interval='4h')
+
+    assert skipped == 0
+    assert len(trades) == 1  # the SELL never opens either: its own bar isn't in candle_time_idx
+    trade = trades[0]
+    assert trade['side'] == 'BUY'
+    assert trade['status'] == 'Open (EOD)'   # NOT 'Closed by opposite signal'
+    assert trade['close_price'] == 102       # bar 3's close, via the EOD path
+    assert trade['exit_time'] == 3
+
+
 def test_unusable_stop_is_skipped_and_counted():
     """A stop on the wrong side of entry rejects the trade instead of resizing it."""
     signals = [signal(0, 'BUY', close=100, sl=110)]  # wrong side for a long
@@ -267,16 +310,36 @@ def test_exit_time_matches_the_reversal_signal_bar_not_the_entry_time():
 
 def test_exit_time_matches_the_eod_fallback_bar_not_the_entry_time():
     """
-    N3: the EOD fallback (close_price stays None through the whole loop, no
-    exit_event ever fires) uses candles[-1]['time'] specifically — the last
-    candle handed in, not merely "whatever bar the loop last visited" (the two
-    happen to coincide here, but the fallback reads candles[-1] directly).
+    N3: the EOD fallback (analyze.py's post-loop `if close_price is None:`
+    branch — close_price stays None because `range(start_idx + 1,
+    len(candles))` never executes even once) uses candles[-1]['time']
+    specifically, not "whatever bar the loop last visited".
+
+    M5 (task-final-wave): the fixture used to give the entry bar TWO more
+    candles after it, with nothing firing on either — but the loop's LAST
+    iteration (the true last bar) still trips resolve_bar_exit's own
+    is_last_bar rule, which returns an ExitEvent(reason='eod') and sets
+    `close_price`/`exit_time` INSIDE the loop (the `else: # 'eod'` branch),
+    never reaching the post-loop fallback this test claims to cover — a
+    degenerate fixture in exactly the dimension it means to pin, the same
+    disease as the branch's C1/N1 defects. Fixed by giving the entry signal
+    NO candle after it at all: `range(start_idx + 1, 1)` is empty, so the
+    loop body provably never runs, and close_price/exit_time can only come
+    from the fallback.
+
+    Mutation-verified: reverting to the original two-extra-bar fixture, this
+    test's assertions still pass — the SAME status string and close price
+    come out of the in-loop 'eod' branch, which is exactly the false-negative
+    M5 flags. The one-bar fixture below is the version that actually
+    discriminates: temporarily reinstating `else: pass` in place of the
+    post-loop fallback (so close_price/exit_time/status would stay
+    None/None/None) breaks this version's assertions, and does NOT break the
+    old two-bar version (which never reaches that code at all).
     """
     signals = [signal(0, 'BUY', close=100, sl=90)]
     candles = [
-        bar(0, o=100, h=101, l=85, c=100),  # entry bar: low(85) would pierce sl=90 if checked
-        bar(1, o=100, h=102, l=98, c=101),  # bar e+1: stop live, nothing fires
-        bar(2, o=101, h=103, l=99, c=102),  # last bar -> EOD, nothing fires
+        bar(0, o=100, h=101, l=85, c=100),  # entry bar — the ONLY candle: range(1, 1) is empty,
+                                             # so the loop body never runs even once.
     ]
     candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
 
@@ -286,6 +349,7 @@ def test_exit_time_matches_the_eod_fallback_bar_not_the_entry_time():
     trade = trades[0]
     assert skipped == 0
     assert trade['status'] == 'Open (EOD)'
-    assert trade['time'] == 0                          # entry
-    assert trade['exit_time'] == candles[-1]['time']    # == 2
-    assert trade['exit_time'] == 2
+    assert trade['time'] == 0                            # entry
+    assert trade['exit_time'] == candles[-1]['time']      # == 0 — the fallback reads candles[-1] directly
+    assert trade['exit_time'] == 0
+    assert trade['close_price'] == candles[-1]['close']   # == 100 — no bar ever priced this differently

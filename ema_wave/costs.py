@@ -51,8 +51,15 @@ def fee_cost(listing, entry_price, exit_price, size) -> float:
 
 def funding_rate_per_bar(listing, interval) -> float:
     """
-    Unsigned funding rate accrued over one bar held, from the registry's
-    annualised `funding_apr` (EXECUTION_MODEL.md §2):
+    Signed funding rate accrued over one bar held, from the registry's
+    annualised `funding_apr` (EXECUTION_MODEL.md §2) — carries `funding_apr`'s
+    own sign through unchanged, never assumed positive: real listings are
+    genuinely negative (ATOMUSDT = -8.7% as of the 2026-09-02 snapshot, one of
+    the ten portfolio names). `funding_cost` below applies the SIDE's sign
+    (+1 long / -1 short) on top of whatever sign this already carries, so a
+    long pays only when the underlying rate is positive; on a negative-
+    funding_apr listing, that same +1 makes a long receive (task-final-wave
+    M7 — see test_negative_funding_apr_flips_both_sides in test_costs.py):
 
         bar_rate = listing.funding_apr / 100 * bar_hours(interval) / (365 * 24)
     """

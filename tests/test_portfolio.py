@@ -3,6 +3,8 @@ Tests for portfolio.run_portfolio — the shared-equity portfolio simulator. Bin
 spec: EXECUTION_MODEL.md §5, task-5-6-brief.md.
 """
 
+from datetime import datetime, timedelta
+
 import pytest
 
 from conftest import bar, signal
@@ -10,7 +12,7 @@ from conftest import bar, signal
 from analyze import INITIAL_DEPOSIT, RISK_PCT, VARIANTS
 from portfolio import (
     Caps, MixedIntervals, MultiPositionVariantNotAllowed, ProxySeriesNotAllowed,
-    SeriesInput, run_portfolio,
+    SeriesInput, _load_portfolio_series, run_portfolio,
 )
 from registry import Listing, lookup
 
@@ -456,41 +458,39 @@ def test_equity_curve_is_chronological_and_seeded_with_initial_deposit():
     assert curve[-1]['equity'] == pytest.approx(119_000.0)        # ends at the true final equity
 
 
-def test_equity_curve_sort_corrects_a_tail_close_that_lands_before_a_later_main_loop_close():
+def test_equity_curve_stays_chronological_when_a_single_bar_series_closes_first_by_time():
     """
-    I4: the "close remaining" tail can append an entry whose OWN time precedes
-    entries the main loop already appended for a different, longer-running
-    series — reproduced directly (not just asserted-generic): AAA is a
-    SINGLE-BAR series (t=5, entry bar == last bar == no bar left to ever
-    resolve it against inside the main loop, so it can ONLY close via the
-    tail, at exit_time=5); BBB spans t=6..9 and closes ordinarily via the main
-    loop's own step 1 at t=9. In raw append order the tail's {time:5,...}
-    entry lands LAST (Python executes the tail only after the whole main loop
-    has finished), even though 5 < 9 — exactly task-5-6-findings-r1.md's own
-    repro shape ("equity_curve times: [5, 1]"). Without the final sort,
-    curve[-1] would be the tail's stale t=5 entry, not BBB's genuinely-latest
-    t=9 close.
+    I4/N1 lineage, UPDATED for I2 (task-final-wave): before I2, AAA — a
+    SINGLE-BAR series (t=5, entry bar == last bar) — had nothing left to ever
+    resolve it against inside the main loop, so it stayed open, un-auditably,
+    until the "close remaining" tail ran at the very end of the WHOLE
+    multi-series timeline, appended out of exit-time order (this test used to
+    pin exactly that: "the tail's {time:5,...} entry lands LAST... without the
+    final sort, curve[-1] would be the tail's stale t=5 entry"). I2 closes
+    AAA immediately instead, at admission (t=5) — see run_portfolio's own
+    "step 3" — so this scenario no longer reaches the tail at all; the sort/
+    re-derivation this test also pins is, for THIS fixture, now defensive
+    only (append order already equals exit-time order once I2 closes AAA up
+    front) — kept anyway, the same "an argument no test pins" reasoning
+    task-final-wave M1 applies to run_multi_position's own always-already-
+    sorted append order.
 
-    N1 (task-5-6-findings-r2.md): a **non-zero fee_bps** on both listings is
-    what makes this fixture also catch the round-2 regression — sorting
-    `trades` by exit_time reorders the PAIRS but, on its own, does nothing to
-    the `equity`/`pnl_pct` baked into each dict at APPEND time. With the
-    original zero-fee listing, AAA's tail close has gross_pnl=0 (its own entry
-    bar IS its exit bar) AND fee=0, so its pnl is exactly 0.0 — inserting a
-    literal zero into a cumulative sum at the wrong position doesn't change
-    any observable total, so that fixture could never have caught this. With
-    fee_bps=5, AAA's tail close costs a real, non-zero fee (net pnl -5.00)
-    even though its gross P&L is still 0 — hand-computed below, matching
-    task-5-6-findings-r2.md's own repro numbers exactly:
-      AAA: pos_size=(100_000*0.01)/10=100; gross=0; fee=(5/2/10_000)*(100+100)*100=5.00
-           -> pnl=-5.00, exit_time=5 (tail)
-      BBB: pos_size=(100_000*0.01)/5=200; gross=(51-50)*200=200; fee=(5/2/10_000)*(50+51)*200=5.05
-           -> pnl=194.95, exit_time=9 (main loop)
-      Honest (exit-ordered) cumulative equity: 100_000 -5.00 = 99_995.00 (AAA),
-      99_995.00 +194.95 = 100_189.95 (BBB, the true final_equity).
+    What DID change observably: I2 also fixes REAL position sizing, not just
+    slot-leaking. Before I2, BBB (entered at t=6, strictly AFTER AAA's t=5
+    close) was wrongly sized off the STALE pre-AAA equity (100,000, since
+    AAA's -5.00 loss hadn't been booked yet) — after I2, AAA's equity is
+    booked at t=5, so BBB is correctly sized off 99,995. Hand-computed:
+      AAA: pos_size=(100_000*0.01)/10=100; gross=0 (same bar in/out);
+           fee=(5/2/10_000)*(100+100)*100=5.00 -> pnl=-5.00, exit_time=5
+      equity after AAA = 100_000 - 5.00 = 99_995.00
+      BBB: pos_size=(99_995*0.01)/5=199.99 (NOT 200 — the pre-I2 number sized
+           off the stale 100_000); gross=(51-50)*199.99=199.99;
+           fee=(5/2/10_000)*(50+51)*199.99=5.0497475
+           -> pnl=199.99-5.0497475=194.9402525, exit_time=9
+      final_equity = 99_995.00 + 194.9402525 = 100_189.9402525
     """
     signals_a = [signal(5, 'BUY', close=100, sl=90)]
-    candles_a = [bar(5, o=100, h=101, l=99, c=100)]              # single bar -> tail-only close
+    candles_a = [bar(5, o=100, h=101, l=99, c=100)]              # single bar -> closes immediately (I2)
     signals_b = [signal(6, 'BUY', close=50, sl=45)]
     candles_b = [
         bar(6, o=50, h=51, l=49, c=50),
@@ -507,21 +507,201 @@ def test_equity_curve_sort_corrects_a_tail_close_that_lands_before_a_later_main_
 
     times = [e['time'] for e in curve]
     assert times == sorted(times)
-    assert curve[-1]['time'] == 9  # BBB's genuinely-latest close, not AAA's stale tail entry
+    assert curve[-1]['time'] == 9  # BBB's genuinely-latest close
 
     trade_a = next(t for t in result['trades'] if t['symbol'] == 'AAA')
     trade_b = next(t for t in result['trades'] if t['symbol'] == 'BBB')
     assert trade_a['pnl'] == pytest.approx(-5.0)
-    assert trade_b['pnl'] == pytest.approx(194.95)
+    # I2: sized off 99_995 (AAA's already-booked equity), not the stale 100_000
+    # that produced pos_size=200 / pnl=194.95 before this fix.
+    assert trade_b['pos_size'] == pytest.approx(199.99)
+    assert trade_b['pnl'] == pytest.approx(194.9402525)
 
-    # N1: each trade's `equity` re-derived in EXIT-TIME order, not baked from
-    # the local `equity` variable's SIMULATION-order value (which, for AAA,
-    # would wrongly already include BBB's +194.95 — see the finding's repro).
     assert trade_a['equity'] == pytest.approx(99_995.0)
-    assert trade_b['equity'] == pytest.approx(100_189.95)
+    assert trade_b['equity'] == pytest.approx(100_189.9402525)
 
     # equity_curve rebuilt from the same re-derivation, not merely re-sorted.
     assert curve[-1]['equity'] == pytest.approx(metrics['final_equity'])
     assert metrics['final_equity'] == pytest.approx(
         INITIAL_DEPOSIT + sum(t['pnl'] for t in result['trades']))
-    assert metrics['final_equity'] == pytest.approx(100_189.95)
+    assert metrics['final_equity'] == pytest.approx(100_189.9402525)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# I2 (task-final-wave): a series ending before the portfolio timeline must free
+# its cap slot immediately, not leak it until the "close remaining" tail
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_single_bar_series_frees_its_cap_slot_immediately_for_a_later_signal():
+    """
+    I2's exact repro shape: "a trade record saying AAA held zero bars and
+    closed at t=0, alongside a rejection saying something blocked BBB at t=2,
+    with nothing in the output reconciling them." AAA is a SINGLE-BAR series
+    (entry bar == its own series' last bar, so it has nothing left to ever be
+    resolved against by the main loop's step 1). With
+    max_concurrent_positions=1, BBB's signal at t=1 — strictly AFTER AAA's
+    only bar — must be ADMITTED: before this fix, AAA's slot stayed occupied
+    (step 1's `idx is None: continue` guard skips a symbol with no bar at
+    this timestamp) until the tail ran at the very end of the WHOLE
+    multi-series timeline, so BBB was wrongly rejected here.
+
+    Mutation-verified: reverting run_portfolio to close AAA only via the
+    "close remaining" tail (i.e. deleting step 3's `for symbol in
+    newly_admitted: if t == last_time_of[symbol]: ...` block) makes this test
+    fail — BBB is rejected with reason='max_concurrent_positions' instead of
+    being admitted.
+    """
+    signals_a = [signal(0, 'BUY', close=100, sl=90)]
+    candles_a = [bar(0, o=100, h=101, l=99, c=100)]  # AAA's ONLY bar — entry == last bar
+    signals_b = [signal(1, 'BUY', close=50, sl=45)]  # fires strictly AFTER AAA's only bar
+    candles_b = [
+        bar(1, o=50, h=51, l=49, c=50),
+        bar(2, o=50, h=52, l=48, c=51),
+    ]
+    series_inputs = [
+        SeriesInput('AAA', '4h', _listing('AAA', 'c1'), signals_a, candles_a),
+        SeriesInput('BBB', '4h', _listing('BBB', 'c2'), signals_b, candles_b),
+    ]
+    caps = Caps(max_concurrent_positions=1, max_positions_per_cluster=10)
+
+    result = run_portfolio(series_inputs, VARIANTS['V1-SL'], caps=caps)
+
+    assert result['rejected_signals'] == []
+    assert {t['symbol'] for t in result['trades']} == {'AAA', 'BBB'}
+
+    trade_a = next(t for t in result['trades'] if t['symbol'] == 'AAA')
+    assert trade_a['exit_time'] == 0        # closed on its own (only) bar
+    assert trade_a['close_price'] == 100    # == entry: no bar e+1 to have moved price
+    assert trade_a['status'] == 'Open (EOD)'
+
+
+def test_same_bar_admissions_are_unaffected_by_i2_self_close_this_round():
+    """
+    I2's step 3 runs AFTER step 2's own candidates loop has decided every
+    admission/rejection for `t` (EXECUTION_MODEL.md §5's admission-order rule
+    is about earlier ADMISSIONS updating cap state for later candidates in
+    the SAME round, not a same-round self-close) — so two single-bar series
+    signalling on the SAME timestamp, under a tight concurrent cap, must
+    still resolve exactly as they did before I2: the second is rejected
+    against the cap state as it stood when checked, even though the first
+    (also single-bar) goes on to free its own slot moments later via step 3.
+    """
+    signals_a = [signal(0, 'BUY', close=100, sl=90)]
+    candles_a = [bar(0, o=100, h=101, l=99, c=100)]
+    signals_b = [signal(0, 'BUY', close=50, sl=45)]
+    candles_b = [bar(0, o=50, h=51, l=49, c=50)]
+    series_inputs = [
+        SeriesInput('AAA', '4h', _listing('AAA', 'c1'), signals_a, candles_a),
+        SeriesInput('BBB', '4h', _listing('BBB', 'c2'), signals_b, candles_b),
+    ]
+    caps = Caps(max_concurrent_positions=1, max_positions_per_cluster=10)
+
+    result = run_portfolio(series_inputs, VARIANTS['V1-SL'], caps=caps)
+
+    # (cluster_id, symbol) ascending: ('c1', 'AAA') < ('c2', 'BBB') -> AAA admitted,
+    # BBB rejected against the cap AS IT STOOD mid-round — unchanged by I2.
+    assert [t['symbol'] for t in result['trades']] == ['AAA']
+    assert len(result['rejected_signals']) == 1
+    assert result['rejected_signals'][0]['symbol'] == 'BBB'
+    assert result['rejected_signals'][0]['reason'] == 'max_concurrent_positions'
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# I3 (task-final-wave): _load_portfolio_series — main()'s per-symbol data-guard
+# and --segment wiring, extracted so it is directly testable without invoking
+# main() itself (forbidden — task-5-6-brief.md's hard constraint).
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _write_candles_csv(path, times):
+    """A clean, positive, OHLC-valid 4h candles CSV — one flat bar per `times`
+    entry, matching analyze.load_candles' expected header exactly."""
+    with open(path, 'w') as f:
+        f.write('open_time,open,high,low,close\n')
+        for t in times:
+            f.write(f'{t.strftime("%Y-%m-%d %H:%M:%S+00")},100,101,99,100\n')
+
+
+def _write_empty_signals_csv(path):
+    """Header only — _load_portfolio_series doesn't need real signals to
+    exercise its own G1/G2/G3 + --segment wiring."""
+    with open(path, 'w') as f:
+        f.write('open_time,signal,signal_type,close,sl_strategy,sl_pct,sl_price\n')
+
+
+def _write_registry_csv(path, wire_symbol='AAA'):
+    with open(path, 'w') as f:
+        f.write('underlying,venue,wire_symbol,family,cluster,fee_bps_roundtrip,funding_apr_pct,funding_sd,is_primary\n')
+        f.write(f'{wire_symbol},Binance,{wire_symbol},crypto,crypto-complex,10,9.3,2,True\n')
+
+
+def test_load_portfolio_series_longest_default_discards_the_shorter_segment_and_reports_it(tmp_path, monkeypatch):
+    """
+    I3: before this fix, main() hardcoded dataguards.longest_segment with no
+    printed trace of what (if anything) was discarded — "a gapped series is
+    silently truncated." A short 2-bar segment, a 3-day gap (past the venue
+    4h default's 12h tolerance), then a longer 4-bar segment: the default
+    'longest' mode must select the 4-bar segment AND the returned
+    data-quality text must say a segment was discarded, AND the JSON
+    series[] entry's segments_discarded must read the real count (1), not
+    null (never checked) or 0 (checked, nothing discarded).
+    """
+    monkeypatch.setenv('TRADING_REGISTRY_CSV', str(tmp_path / 'registry.csv'))
+    _write_registry_csv(tmp_path / 'registry.csv', wire_symbol='AAA')
+
+    start = datetime(2024, 1, 1)
+    short_seg = [start + timedelta(hours=4 * i) for i in range(2)]
+    gap_start = short_seg[-1] + timedelta(days=3)
+    long_seg = [gap_start + timedelta(hours=4 * i) for i in range(4)]
+
+    _write_candles_csv(tmp_path / 'candles_AAAUSDT_4h.csv', short_seg + long_seg)
+    _write_empty_signals_csv(tmp_path / 'signals_AAAUSDT_4h.csv')
+
+    series_inputs, series_report_entries, data_quality_text = _load_portfolio_series(
+        'AAAUSDT', '4h', 'venue', tmp_path, allow_nonpositive=False,
+        max_gap_intervals=None, segment_mode='longest')
+
+    assert len(series_inputs) == 1
+    assert series_inputs[0].symbol == 'AAAUSDT'  # single segment -> byte-identical to the bare symbol
+    assert len(series_inputs[0].candles) == 4     # the LONGER segment, not the 2-bar one
+
+    assert len(series_report_entries) == 1
+    entry = series_report_entries[0]
+    assert entry['symbol'] == 'AAAUSDT'
+    assert entry['bars'] == 4              # this SEGMENT's own count
+    assert entry['segments_discarded'] == 1  # real count, not null and not 0
+
+    assert 'bars: 6' in data_quality_text        # the WHOLE (unsliced) series
+    assert 'discarded:' in data_quality_text     # I3: no longer silently truncated
+
+
+def test_load_portfolio_series_all_mode_yields_one_series_input_per_segment_disambiguated(tmp_path, monkeypatch):
+    """
+    I3's --segment all: every segment is run, each admitted into the shared
+    portfolio as its own series, labelled via the SAME _segment_label
+    analyze.py's own CSVs/charts use — so two segments of one symbol never
+    collide inside one shared-equity portfolio run (mirrors M3's fix for
+    analyze.py's JSON path).
+    """
+    monkeypatch.setenv('TRADING_REGISTRY_CSV', str(tmp_path / 'registry.csv'))
+    _write_registry_csv(tmp_path / 'registry.csv', wire_symbol='AAA')
+
+    start = datetime(2024, 1, 1)
+    seg1 = [start + timedelta(hours=4 * i) for i in range(2)]
+    gap_start = seg1[-1] + timedelta(days=3)
+    seg2 = [gap_start + timedelta(hours=4 * i) for i in range(4)]
+
+    _write_candles_csv(tmp_path / 'candles_AAAUSDT_4h.csv', seg1 + seg2)
+    _write_empty_signals_csv(tmp_path / 'signals_AAAUSDT_4h.csv')
+
+    series_inputs, series_report_entries, _text = _load_portfolio_series(
+        'AAAUSDT', '4h', 'venue', tmp_path, allow_nonpositive=False,
+        max_gap_intervals=None, segment_mode='all')
+
+    assert [si.symbol for si in series_inputs] == ['AAAUSDT_seg1', 'AAAUSDT_seg2']
+    assert [len(si.candles) for si in series_inputs] == [2, 4]
+    assert [e['symbol'] for e in series_report_entries] == ['AAAUSDT_seg1', 'AAAUSDT_seg2']
+    assert [e['symbol'] for e in series_report_entries] == [si.symbol for si in series_inputs]
+    # Nothing discarded under 'all' — segments_to_run covers every segment found.
+    assert [e['segments_discarded'] for e in series_report_entries] == [0, 0]
+    # Both segments share ONE Listing (looked up once against the real symbol).
+    assert series_inputs[0].listing is series_inputs[1].listing

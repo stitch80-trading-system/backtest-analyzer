@@ -39,6 +39,7 @@ from analyze import (
     plot_equity_start_points,
     plot_signal_distribution,
     write_equity_csv,
+    write_trades_csv,
 )
 from dataguards import NonPositivePrice, RepairReport, Segment, segment_series
 
@@ -797,3 +798,96 @@ def test_build_series_report_entry_segments_discarded_null_when_guards_not_passe
     )
 
     assert entry['segments_discarded'] is None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# M3 (task-final-wave): main()'s --json-out call site passes _segment_label's
+# result, not the bare symbol, so two segments never collide on (symbol,
+# interval) in series[] — main() itself may not be invoked, so this reproduces
+# the exact composition main()'s loop now performs per segment.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_build_series_report_entry_with_segment_label_disambiguates_across_segments():
+    """
+    Before this fix, main()'s --segment all loop passed the bare `symbol` into
+    _build_series_report_entry for EVERY segment, so two series[] entries for
+    the same (symbol, interval) were indistinguishable. _segment_label already
+    disambiguated CSV/chart filenames; the JSON call site just hadn't inherited
+    it. Reproduces main()'s own per-segment sequence — _segment_label THEN
+    _build_series_report_entry with its result — since main() may not be
+    invoked directly.
+    """
+    early = [bar(datetime(2024, 1, 1) + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(2)]
+    gap_start = early[-1]['time'] + timedelta(days=3)
+    late = [bar(gap_start + timedelta(hours=4 * i), 20, 21, 19, 20) for i in range(2)]
+    all_candles = early + late
+    repair_report = RepairReport(bars_checked=4, bars_repaired=0, first_examples=[])
+    segments = segment_series(all_candles, '4h', data_source='venue')
+    assert len(segments) == 2  # sanity: the gap really does split into two segments
+
+    all_stats = [('V1-SL', _fake_stats())]
+    skipped_by_variant = {'V1-SL': 0}
+
+    entries = []
+    for seg_num, seg in enumerate(segments, start=1):
+        symbol_label = _segment_label('BTCUSDT', seg_num, segments)
+        seg_candles = all_candles[seg.start_idx:seg.end_idx + 1]
+        entries.append(_build_series_report_entry(
+            symbol_label, '4h', 'venue', seg_candles, all_stats,
+            repair_report, segments, segments, skipped_by_variant,
+        ))
+
+    assert entries[0]['symbol'] == 'BTCUSDT_seg1'
+    assert entries[1]['symbol'] == 'BTCUSDT_seg2'
+    # The exact bug this pins: passing the bare 'BTCUSDT' for both would collide.
+    assert (entries[0]['symbol'], entries[0]['interval']) != (entries[1]['symbol'], entries[1]['interval'])
+
+
+def test_build_series_report_entry_single_segment_keeps_the_bare_symbol():
+    """Guard against a fix that's too aggressive: the common case — one
+    segment, no gap — must stay byte-identical to the bare symbol, so every
+    published (single-segment) report is unaffected by M3's fix."""
+    candles = [bar(datetime(2024, 1, 1) + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(3)]
+    repair_report = RepairReport(bars_checked=3, bars_repaired=0, first_examples=[])
+    segments = segment_series(candles, '4h', data_source='venue')
+    assert len(segments) == 1
+
+    symbol_label = _segment_label('BTCUSDT', 1, segments)
+    entry = _build_series_report_entry(
+        symbol_label, '4h', 'venue', candles, [('V1-SL', _fake_stats())],
+        repair_report, segments, segments, {'V1-SL': 0},
+    )
+    assert entry['symbol'] == 'BTCUSDT'
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# write_trades_csv cost columns (graduated fix, task-final-wave)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_write_trades_csv_includes_gross_fee_and_funding_columns(tmp_path):
+    """
+    The branch's headline claim is "cost-destroyed" and this per-trade CSV
+    was the only artifact where a reader could not audit that trade by
+    trade — only the already-net P&L was visible. Direct field access
+    (t['gross_pnl'] etc., not .get()) means a trade dict missing a cost field
+    raises instead of silently printing a misleading 0.00.
+    """
+    trades = [{
+        'time': datetime(2024, 1, 1), 'side': 'BUY', 'type': 'TEST',
+        'entry': 100.0, 'sl': 90.0, 'close_price': 105.0, 'pos_size': 10.0,
+        'gross_pnl': 50.0, 'fee_cost': 2.0, 'funding_cost': 1.0,
+        'pnl': 47.0, 'pnl_pct': 4.7, 'equity': INITIAL_DEPOSIT + 47.0,
+        'status': 'Closed by opposite signal',
+    }]
+    path = tmp_path / 'trades.csv'
+    write_trades_csv(trades, path)
+
+    with open(path, newline='') as f:
+        rows = list(csv.DictReader(f))
+
+    assert rows[0]['Gross P&L ($)'] == '50.00'
+    assert rows[0]['Fee Cost ($)'] == '2.00'
+    assert rows[0]['Funding Cost ($)'] == '1.00'
+    # Pre-existing columns still there, in the same net-of-cost sense as before.
+    assert rows[0]['P&L ($)'] == '47.00'
+    assert rows[0]['Status'] == 'Closed by opposite signal'

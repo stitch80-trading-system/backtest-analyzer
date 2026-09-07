@@ -332,7 +332,22 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
         for ci in range(start_idx + 1, len(candles)):
             c = candles[ci]
             is_last_bar = (ci == len(candles) - 1)
-            signal_on_bar = next_sig_time is not None and c['time'] >= next_sig_time
+            # I4 (task-final-wave): exact equality, never `>=`. The old
+            # `c['time'] >= next_sig_time` treated the FIRST bar at/after a
+            # missing signal time as if the signal fired ON that (wrong,
+            # later) bar — so a signal whose own bar is absent from `candles`
+            # (e.g. inside a G2-discarded gap) still closed the position, one
+            # bar late, at a bar the segment never actually included. Every
+            # `c` here is drawn from `candles` itself (this loop only ever
+            # visits bars that exist in it), so `c['time'] == next_sig_time`
+            # is true if and only if next_sig_time is genuinely in
+            # candle_time_idx for THIS bar — a signal in a discarded span can
+            # never match any `c['time']` at all, and the position simply
+            # stays open past it, exactly like run_multi_position's
+            # `signal_at.get(c_time)` and portfolio.py's
+            # `candle_index_of[symbol].get(t)` already do (I4 ruling: the
+            # multi/portfolio behaviour is correct; this engine adopts it).
+            signal_on_bar = next_sig_time is not None and c['time'] == next_sig_time
             held_closes.append(c['close'])
 
             exit_event = resolve_bar_exit(c, side, current_sl, signal_on_bar, is_last_bar)
@@ -496,7 +511,13 @@ class OpenPosition:
         elif event.reason == 'signal':
             self.status = 'Closed by opposite signal'
         else:  # 'eod'
-            self.status = 'End of data'
+            # 'Open (EOD)' (task-final-wave, graduated fix), not 'End of data'
+            # — one status word, three engines (run_single_position, this
+            # OpenPosition, portfolio._PortfolioPosition), shared consumers
+            # (compute_stats' status buckets, any downstream report reading
+            # `status` text). A known contract divergence left in place is
+            # how I4 happened.
+            self.status = 'Open (EOD)'
 
         return event
 
@@ -637,7 +658,9 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r, listi
         last_candle = candles[-1]
         for pos in open_positions:
             if not pos.is_closed():
-                pos.close_at(last_candle['close'], exit_time=last_candle['time'], reason='End of data')
+                # 'Open (EOD)', not 'End of data' — same graduated fix as
+                # OpenPosition.resolve's own 'eod' branch above.
+                pos.close_at(last_candle['close'], exit_time=last_candle['time'], reason='Open (EOD)')
                 equity += pos.realized_pnl
                 trades.append(pos.to_dict(equity))
 
@@ -654,6 +677,30 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r, listi
     # unsorted) keeps that invariant correct and self-evident regardless of
     # append order.
     trades.sort(key=lambda t: t['exit_time'])
+
+    # M1 (task-final-wave): re-derive `equity`/`pnl_pct` from INITIAL_DEPOSIT by
+    # walking the now-sorted list — the same N1 fix portfolio.run_portfolio's
+    # own re-derivation applies after ITS sort (see its docstring), applied
+    # here for the first time. This is the third instance of the SAME shape:
+    # a fix landed on one engine (run_portfolio) and not its twin. Unlike
+    # run_portfolio, this engine's append order is PROVABLY already
+    # exit-time-sorted (every append's exit_time is either the candle index
+    # `ci` currently being walked, which only increases, or the "close
+    # remaining" tail's `last_candle['time']`, which is this series' own
+    # maximum — so the baked `equity`/`pnl_pct` above are already correct,
+    # verified by mutation: deleting this block changes no test's output).
+    # Kept anyway and made unconditional rather than relying on that argument
+    # holding forever — "correct today only because append order equals exit
+    # order... an argument no test pins" is exactly the shape task-final-wave
+    # M1 flags. Never touch pos_size/gross_pnl/fee_cost/funding_cost, which
+    # are honest at append time regardless of order.
+    eq = INITIAL_DEPOSIT
+    for t in trades:
+        pre_close_equity = eq
+        eq += t['pnl']
+        t['equity'] = eq
+        t['pnl_pct'] = (t['pnl'] / pre_close_equity) * 100 if pre_close_equity > 0 else 0
+
     return trades, skipped_unusable_stop
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -790,16 +837,28 @@ def _equity_filename(symbol, vname, interval, start_year=None):
     return f'equity_{symbol}_{vname}_{interval}{suffix}.csv'
 
 def write_trades_csv(trades, filepath):
+    """
+    Graduated fix (task-final-wave): also carries Gross P&L / Fee Cost /
+    Funding Cost per trade — the branch's headline claim is "cost-destroyed"
+    and this per-trade CSV was the only artifact where a reader could NOT
+    audit that trade by trade (only the already-net P&L was visible here).
+    Direct indexing (`t['gross_pnl']`, not `.get()`) — same reasoning as
+    compute_stats' own total_fees/total_funding: every engine sets these keys
+    on every trade dict, so a record missing one is a caller bug and a
+    KeyError is the correct outcome, not a silently misleading 0.00.
+    """
     with open(filepath, 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(['Signal Time', 'Side', 'Type', 'Entry', 'SL',
                      'Pos Size', 'Close Price',
+                     'Gross P&L ($)', 'Fee Cost ($)', 'Funding Cost ($)',
                      'P&L ($)', 'P&L (%)', 'Equity', 'Status'])
         for t in trades:
             w.writerow([
                 t['time'].strftime('%Y-%m-%d %H:%M'), t['side'], t['type'],
                 fmt(t['entry']), fmt(t['sl']),
                 f"{t['pos_size']:.6f}", fmt(t['close_price']),
+                f"{t['gross_pnl']:.2f}", f"{t['fee_cost']:.2f}", f"{t['funding_cost']:.2f}",
                 f"{t['pnl']:.2f}", f"{t['pnl_pct']:.2f}",
                 f"{t['equity']:.2f}", t['status'],
             ])
@@ -1268,9 +1327,21 @@ def main():
             # "without it, behaviour is unchanged" (task-5-6-brief.md) reads as
             # "without it, nothing here runs at all", not merely "nothing here
             # prints".
+            #
+            # M3 (task-final-wave): `symbol_label`, NOT the bare `symbol` —
+            # under --segment all on a series with more than one segment,
+            # passing the bare symbol here made two series[] entries share
+            # one (symbol, interval) key. _segment_label already disambiguates
+            # CSV/chart filenames above (symbol_label is byte-identical to
+            # `symbol` for the common single-segment case, so this is a no-op
+            # for every published report); the JSON path just hadn't inherited
+            # it. (Tier lookup, inside _build_series_report_entry, then keys
+            # on this same value — a synthetic '..._seg2' label reads as "no
+            # tier on file" rather than a wrong guess, which is correct: tier
+            # is genuinely not known at segment granularity.)
             if args.json_out:
                 series_reports.append(_build_series_report_entry(
-                    symbol, interval, args.data_source, seg_candles, all_stats,
+                    symbol_label, interval, args.data_source, seg_candles, all_stats,
                     repair_report, segments, segments_to_run, skipped_by_variant,
                 ))
 
@@ -1367,6 +1438,12 @@ def main():
             caps=_PortfolioCaps(),
             initial_deposit=INITIAL_DEPOSIT,
             risk_pct=RISK_PCT,
+            # I1 (task-final-wave): this run IS single-symbol (--symbol), even
+            # though it sweeps six variants across two intervals — report the
+            # one thing it does have a single answer for. variant/interval
+            # stay None (report_json.build_run_block's own "not applicable,
+            # never guessed" convention), same as universe_version above.
+            symbols=[symbol],
         )
         with open(args.json_out, 'w') as f:
             json.dump(report, f, indent=2)

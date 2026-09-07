@@ -48,10 +48,13 @@ from analyze import (
     INITIAL_DEPOSIT,
     RISK_PCT,
     VARIANTS,
+    _data_quality_block,
     _is_breakeven,
     _load_and_guard_candles,
     _require_data_files,
     _resolve_data_paths,
+    _segment_label,
+    _select_segments,
     calc_position_size,
     compute_stats,
     load_signals,
@@ -272,6 +275,17 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
          against the CURRENT (already-updated-by-earlier-admissions-this-round)
          cap state. This ordering is arbitrary but deterministic, so runs reproduce
          — it is also a Phase 7 sweep dimension.
+      3. Then close out same-bar orphans (I2, task-final-wave). Any position just
+         admitted in step 2 whose own series has no bar after `t` (its entry bar
+         IS its series' last bar) is closed right here, at `t` — AFTER every
+         candidate for `t` has already been admitted or rejected, so this never
+         changes a same-round cap decision, only what a later timestamp (from
+         ANY series) sees. Without this a slot leaks: step 1 above only ever
+         looks up a position's OWN series' candle at `t` (`idx is None: continue`
+         when there isn't one), so a position whose series has ended keeps its
+         concurrent/cluster slot — and keeps every later admission's position
+         sizing off stale equity — until the "close remaining" tail far below
+         finally runs, at the very end of the WHOLE multi-series timeline.
 
     Returns a dict: caps, trades (+'symbol'/'exit_time' per trade, sorted by
     exit_time with `equity`/`pnl_pct` RE-DERIVED in that order — task-5-6-
@@ -342,6 +356,11 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
     signal_of = {si.symbol: {s['time']: s for s in si.signals} for si in series_inputs}
     listing_of = {si.symbol: si.listing for si in series_inputs}
     interval_of = {si.symbol: si.interval for si in series_inputs}
+    # I2 (task-final-wave): the timestamp of each symbol's own LAST candle —
+    # precomputed once so admission (step 2/3 below) can tell, without
+    # re-deriving it, whether a position it just opened has any bar left in
+    # ITS OWN series to ever be resolved against.
+    last_time_of = {si.symbol: si.candles[-1]['time'] for si in series_inputs}
 
     all_times = sorted({c['time'] for si in series_inputs for c in si.candles})
 
@@ -363,6 +382,30 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
     open_by_symbol = {}                     # symbol -> _PortfolioPosition
     cluster_open_count = defaultdict(int)   # cluster_id -> count of open positions
     open_count = 0
+
+    def _close_out_at_own_last_bar(symbol):
+        """
+        Close `open_by_symbol[symbol]` at its own series' final candle, status
+        'Open (EOD)' (I2, task-final-wave) — the shared body for two call
+        sites below: step 3 (a position admitted on the SAME bar its own
+        series ends on) and the "close remaining" tail (now a defensive
+        backstop only — see its comment). Reads `candles_of[symbol][-1]`
+        directly, the honest market price, rather than the position's own
+        `entry` — same distinction EXECUTION_MODEL.md §2 draws everywhere
+        else ("fills stay honest market prices"), even though the two are
+        numerically identical whenever a signal's `close` matches its own
+        bar's `close` (the normal case).
+        """
+        nonlocal equity, open_count
+        pos = open_by_symbol[symbol]
+        last_candle = candles_of[symbol][-1]
+        pos.close(last_candle['close'], exit_time=last_candle['time'])
+        pos.status = 'Open (EOD)'
+        equity += pos.realized_pnl
+        trades.append(pos.to_trade_dict(equity))
+        del open_by_symbol[symbol]
+        open_count -= 1
+        cluster_open_count[pos.cluster_id] -= 1
 
     for t in all_times:
         # ── Step 1: resolve open positions first (frees slots before step 2 runs) ──
@@ -420,6 +463,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
 
         candidates.sort(key=lambda pair: (listing_of[pair[0]].cluster_id, pair[0]))
 
+        newly_admitted = []  # I2 below: symbols admitted THIS timestamp
         for symbol, sig in candidates:
             side = sig['signal']
             entry_price = sig['close']
@@ -455,30 +499,46 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
             )
             open_count += 1
             cluster_open_count[cluster_id] += 1
+            newly_admitted.append(symbol)
 
-    # Close remaining: only reachable when a position's entry bar was itself the
-    # last bar of ITS series, so the main loop above never visited a later
-    # timestamp to resolve it against (entry bars are never stop-checked — the
-    # same edge case analyze.run_multi_position's own "Close remaining" tail
-    # handles, for the same reason). held_closes stays empty and funding_cost is
-    # correctly 0.0: there is no bar e+1 to have accrued funding over.
+        # ── Step 3 (I2, task-final-wave): close, THIS SAME timestamp, any
+        # position just admitted whose own series has no bar after `t` ──
+        # Deliberately AFTER the candidates loop above has fully decided every
+        # admission/rejection for `t` — so this never changes which candidates
+        # got admitted or rejected against THIS round's cap state (EXECUTION_
+        # MODEL.md §5's "already-updated-by-earlier-admissions-this-round"
+        # rule is about EARLIER ADMISSIONS, not a same-round self-close). It
+        # only changes what happens to a just-admitted position's slot and
+        # `equity` from the NEXT timestamp onward.
+        #
+        # Without this, such a position sits in open_by_symbol un-resolved:
+        # step 1's `idx is None: continue` guard (above) skips it at every
+        # later timestamp from every OTHER series, since its own series has
+        # no bar there — holding its concurrent/cluster slot, and pricing
+        # every later admission off STALE equity that doesn't yet reflect
+        # this position's already-known outcome, until the "close remaining"
+        # tail below finally runs at the very end of the WHOLE multi-series
+        # timeline. Repro (task-final-wave I2): a trade record saying AAA
+        # held zero bars and closed at t=0, alongside a rejection saying
+        # something blocked BBB at t=2, with nothing reconciling the two.
+        for symbol in newly_admitted:
+            if t == last_time_of[symbol]:
+                _close_out_at_own_last_bar(symbol)
+
+    # Close remaining: DEFENSIVE BACKSTOP ONLY (I2, task-final-wave) — step 3
+    # above now closes, within the SAME timestamp, any position admitted on
+    # its own series' last bar, so this should never find anything left in
+    # open_by_symbol: every symbol's own last-bar timestamp is one of
+    # `all_times` (the union of every series' own candle times), and by the
+    # time the main loop above visits it, the position is either resolved by
+    # step 1 (already open before this timestamp — is_last_bar=True
+    # guarantees resolve_bar_exit fires) or by step 3 (admitted at this same
+    # timestamp). Left in place rather than removed — same reasoning as the
+    # "signal_on_bar=True guarantees resolve() always fires" guard in step 1
+    # above: a broken invariant here should still resolve loudly downstream,
+    # not silently drop a position.
     for symbol in list(open_by_symbol.keys()):
-        pos = open_by_symbol[symbol]
-        last_candle = candles_of[symbol][-1]
-        pos.close(last_candle['close'], exit_time=last_candle['time'])
-        pos.status = 'Open (EOD)'
-        equity += pos.realized_pnl
-        # Same caveat as step 1's close branch above — this bakes the LOCAL
-        # `equity` variable's value, which by now reflects EVERY position the
-        # main loop already closed at any later timestamp too (the tail only
-        # runs after that whole loop has finished), even though this
-        # position's own exit_time can be earlier than theirs. See the N1
-        # re-derivation after the final sort, below.
-        trades.append(pos.to_trade_dict(equity))
-
-        del open_by_symbol[symbol]
-        open_count -= 1
-        cluster_open_count[pos.cluster_id] -= 1
+        _close_out_at_own_last_bar(symbol)
 
     # C1/I4 (task-5-6-findings-r1.md): sort by exit_time / time, NEVER by the
     # entry `time` — see the exit-order note in this function's docstring for why
@@ -538,6 +598,93 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps()):
 # construction, so it cannot be bolted onto that loop — task-5-6-brief.md).
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _load_portfolio_series(symbol, interval, data_source, base_dir, allow_nonpositive,
+                            max_gap_intervals, segment_mode):
+    """
+    Load, guard (G1/G2/G3) and segment ONE symbol's data for a portfolio run
+    (task-final-wave I3) — main()'s per-symbol wiring, extracted so it is
+    directly testable without invoking main() itself (main() may not be
+    invoked in a test — task-5-6-brief.md's hard constraint — the same reason
+    analyze.py's _data_quality_block/_segment_label/_select_segments/
+    _build_series_report_entry were extracted out of ITS main()).
+
+    Before this fix, main() hardcoded dataguards.longest_segment and silently
+    truncated a gapped series with no way for the operator to choose
+    otherwise, and printed no _data_quality_block at all — contradicting the
+    invariant task 6.G established for analyze.py/analyze_multi.py: "a clean
+    series still prints the block — silence is not evidence of cleanliness"
+    (analyze.py's _data_quality_block docstring). Both are fixed here: G2
+    segmentation now honours `segment_mode` ('longest' default, 'all' runs
+    every segment — same two choices and same _select_segments analyze.py's
+    own --segment flag uses), and the data-quality block is always returned
+    for the caller to print, clean or not.
+
+    Returns (series_inputs, series_report_entries, data_quality_text):
+      - `series_inputs`: one portfolio.SeriesInput per segment ACTUALLY run
+        (one, under the 'longest' default; possibly several under 'all'),
+        each labelled via analyze._segment_label exactly like analyze.py's own
+        per-segment CSVs/charts, so two segments of one symbol never collide
+        as two "same-symbol" series inside one shared-equity portfolio run —
+        the SeriesInput.symbol becomes e.g. 'BTCUSDT_seg2', which is also what
+        ends up in that segment's trades[]/rejected_signals[] `symbol` field.
+        Under the 'longest' default (today's only production use), the label
+        is byte-identical to the bare `symbol` (_segment_label's own
+        contract), so this is a no-op for every published portfolio run.
+      - `series_report_entries`: one report_json series[] entry per segment,
+        SAME symbol label as its SeriesInput (M3's same-wave fix: a JSON
+        series[] entry must carry whatever label disambiguates it, not the
+        bare symbol, or two segments collide on (symbol, interval)). Tier is
+        looked up against the REAL `symbol`, not the segment label — tier is
+        a property of the underlying instrument, not of which segment
+        happened to be selected. `variants` is always `[]`: this CLI runs
+        exactly ONE variant THROUGH the shared portfolio, never analyze.py's
+        six-variant PER-SYMBOL ISOLATED ranking sweep, so there is no
+        per-series metrics block to report honestly here — see the
+        --json-out call site's own comment for why that is a genuine scope
+        boundary, not a data-quality gap dressed up as one.
+      - `data_quality_text`: _data_quality_block's printed block for the
+        WHOLE (unsliced) series — bars/repairs/segments/discarded, the same
+        shape analyze.py's own main() prints — for the caller to print once
+        per symbol, unconditionally.
+    """
+    sig_path, candle_path = _resolve_data_paths(symbol, interval, base_dir)
+    _require_data_files(sig_path, candle_path, symbol, interval)
+
+    signals = load_signals(sig_path)
+    candles, repair_report, offending = _load_and_guard_candles(
+        candle_path, symbol, interval, allow_nonpositive)
+
+    resolved_max_gap = dataguards.resolve_max_gap_intervals(max_gap_intervals, data_source, interval)
+    segments = dataguards.segment_series(
+        candles, interval, max_gap_intervals=resolved_max_gap, data_source=data_source)
+    segments_to_run = _select_segments(segments, segment_mode)
+
+    data_quality_text = _data_quality_block(
+        symbol, interval, candles, repair_report, offending,
+        segments=segments, segments_to_run=segments_to_run,
+        max_gap_intervals=resolved_max_gap, data_source=data_source)
+
+    listing = registry.lookup(symbol, data_source)  # once — same Listing for every segment of this symbol
+
+    series_inputs = []
+    series_report_entries = []
+    for seg_num, seg in enumerate(segments_to_run, start=1):
+        symbol_label = _segment_label(symbol, seg_num, segments_to_run)
+        seg_candles = candles[seg.start_idx:seg.end_idx + 1]
+
+        series_inputs.append(SeriesInput(
+            symbol=symbol_label, interval=interval, listing=listing,
+            signals=signals, candles=seg_candles))
+        series_report_entries.append(report_json.build_series_entry(
+            symbol=symbol_label, interval=interval, data_source=data_source,
+            candles=seg_candles, variants=[],
+            tier=report_json.lookup_tier(symbol, interval),
+            repair_report=repair_report, segments=segments, segments_to_run=segments_to_run,
+        ))
+
+    return series_inputs, series_report_entries, data_quality_text
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(
@@ -562,6 +709,13 @@ def main():
                         dest='max_positions_per_cluster', help='Caps override — Phase 7 sweep dimension.')
     parser.add_argument('--allow-nonpositive', action='store_true', dest='allow_nonpositive',
                         help='G1 override, same semantics as analyze.py --allow-nonpositive.')
+    parser.add_argument('--segment', default='longest', choices=['longest', 'all'],
+                        help="G2 (EXECUTION_MODEL.md §4, task-final-wave I3): 'longest' (default) runs "
+                             "only each symbol's longest contiguous bar segment; 'all' runs every "
+                             "segment of every symbol, each admitted into the SAME shared portfolio as "
+                             "its own series (labelled e.g. 'BTCUSDT_seg2' — see _load_portfolio_series). "
+                             "Before this flag existed, a gapped series was always silently truncated "
+                             "to its longest segment with no way to choose otherwise.")
     parser.add_argument('--max-gap-intervals', type=int, default=None, dest='max_gap_intervals',
                         help='G2 override, same semantics as analyze.py --max-gap-intervals.')
     parser.add_argument('--json-out', default=None, dest='json_out',
@@ -574,23 +728,18 @@ def main():
                 max_positions_per_cluster=args.max_positions_per_cluster)
 
     series_inputs = []
+    series_reports = []  # --json-out only (I3) — one report_json series[] entry per segment actually run
     for symbol in symbols:
-        sig_path, candle_path = _resolve_data_paths(symbol, args.interval, base_dir)
-        _require_data_files(sig_path, candle_path, symbol, args.interval)
-
-        signals = load_signals(sig_path)
-        candles, _repair_report, _offending = _load_and_guard_candles(
-            candle_path, symbol, args.interval, args.allow_nonpositive)
-        listing = registry.lookup(symbol, args.data_source)
-
-        resolved_max_gap = dataguards.resolve_max_gap_intervals(args.max_gap_intervals, args.data_source, args.interval)
-        segments = dataguards.segment_series(
-            candles, args.interval, max_gap_intervals=resolved_max_gap, data_source=args.data_source)
-        longest = dataguards.longest_segment(segments)
-        seg_candles = candles[longest.start_idx:longest.end_idx + 1]
-
-        series_inputs.append(SeriesInput(
-            symbol=symbol, interval=args.interval, listing=listing, signals=signals, candles=seg_candles))
+        sym_series_inputs, sym_series_reports, data_quality_text = _load_portfolio_series(
+            symbol, args.interval, args.data_source, base_dir, args.allow_nonpositive,
+            args.max_gap_intervals, args.segment)
+        # Printed unconditionally — clean or not (task-guards-findings-r1.md
+        # I3's invariant, task-final-wave I3: this CLI used to print no
+        # data-quality block at all).
+        print()
+        print(data_quality_text)
+        series_inputs.extend(sym_series_inputs)
+        series_reports.extend(sym_series_reports)
 
     result = run_portfolio(series_inputs, VARIANTS[args.variant], caps=caps)
 
@@ -604,21 +753,26 @@ def main():
               f'PF: {m["profit_factor"]:.2f}   MaxDD: {m["max_dd_pct"]:.1f}%')
 
     if args.json_out:
-        # series=[]: this CLI runs ONE variant across the shared portfolio, not
-        # the per-symbol isolated 6-variant ranking sweep analyze.py's --json-out
-        # produces (task 6.6: "Keep the per-name isolated runner for ranking" is
-        # analyze.py's job, not this one's) — so there is no per-series variants[]
-        # data here to report honestly. A half-populated series[] entry (real
-        # bars/tier, but variants: [] and skipped_unusable_stop: null because this
-        # run never computed them) would look like a data-quality gap rather than
-        # the scope boundary it actually is; omitting series entirely says so
-        # plainly. run{} provenance and the portfolio{} block are exactly what
-        # this CLI actually computed.
+        # series=series_reports (task-final-wave I3 — this used to be the
+        # hardcoded empty list `[]`, discarding _repair_report/_offending and
+        # printing no data-quality block at all, contradicting the invariant
+        # task 6.G established for analyze.py/analyze_multi.py: "a clean
+        # series still prints the block — silence is not evidence of
+        # cleanliness"). Each entry's `variants` is still always `[]`: this
+        # CLI runs ONE variant across the shared portfolio, not the per-symbol
+        # isolated 6-variant ranking sweep analyze.py's --json-out produces
+        # (task 6.6: "Keep the per-name isolated runner for ranking" is
+        # analyze.py's job, not this one's), so there is no per-series metrics
+        # block to report honestly — only the data-quality fields
+        # (bars/tier/segments_discarded/ohlc_repairs), which this run DID
+        # compute and must not omit. `portfolio.variant`/`run.variant` (I1)
+        # are what tell a reader which VARIANTS name actually ran.
         report = report_json.build_report(
-            series=[],
-            portfolio=report_json.build_portfolio_block(result),
+            series=series_reports,
+            portfolio=report_json.build_portfolio_block(result, variant=args.variant),
             caps=caps, initial_deposit=INITIAL_DEPOSIT, risk_pct=RISK_PCT,
             universe_version=None,
+            variant=args.variant, symbols=symbols, interval=args.interval,
         )
         with open(args.json_out, 'w') as f:
             json.dump(report, f, indent=2)

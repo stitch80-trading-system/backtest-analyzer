@@ -57,7 +57,64 @@ from analyze import (
     compute_stats,
 )
 from execution import resolve_bar_exit, is_usable_stop  # noqa: F401 — re-exported per finding I1
+import dataguards
 import registry
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# G2 wiring (task-final-wave I5)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _load_guarded_proxy_series(symbol, interval, base_dir, allow_nonpositive):
+    """
+    Load + guard (G1/G2/G3) ONE proxy symbol's series for this file's main()
+    (task-final-wave I5) — extracted so the G2 wiring below is directly
+    testable without invoking main() itself (forbidden — task-5-6-brief.md's
+    hard constraint — the same reason analyze.py's _data_quality_block/
+    _segment_label/_build_series_report_entry were extracted out of ITS
+    main()).
+
+    G2 (series-gap segmentation) was NOT wired into this file before this
+    fix — the stale comment this replaces claimed "the gap evidence
+    (task-guards-brief.md) is specific to the venue 4h series analyze.py
+    handles, not this file's Yahoo/Tier-B 1d instruments." That was false:
+    dataguards.resolve_max_gap_intervals's widened proxy+1d default (5
+    intervals / 120h, covering a Good-Friday-class closure) exists
+    PRECISELY for the calendar-gapped daily data this file reads
+    (allcandles_{symbol}_1d.csv) — the real proxy files, read only here,
+    not by analyze.py --data-source proxy (which resolves a DIFFERENT,
+    unreached candles_{sym}_1d.csv path — see I5's own finding). So a
+    Critical-severity guard fix shipped a branch nothing reached, and every
+    proxy daily series was silently computed straight across its own gap.
+    Always runs the longest contiguous segment (this file has no --segment
+    flag of its own, unlike analyze.py/portfolio.py — matches
+    analyze.py's own 'longest' default).
+
+    Returns (seg_candles, candle_time_idx, data_quality_text) — the guarded,
+    segment-sliced candles and their time index, ready for run_variant, plus
+    _data_quality_block's printed text (bars/repairs/segments/discarded) for
+    the WHOLE (unsliced) series, for the caller to print unconditionally —
+    "a clean series still prints the block — silence is not evidence of
+    cleanliness" (task-guards-findings-r1.md I3), same as analyze.py's own
+    main().
+    """
+    candle_path = base_dir / f'allcandles_{symbol}_{interval}.csv'
+    candles, repair_report, offending = _load_and_guard_candles(
+        candle_path, symbol, interval, allow_nonpositive)
+
+    resolved_max_gap = dataguards.resolve_max_gap_intervals(None, 'proxy', interval)
+    segments = dataguards.segment_series(
+        candles, interval, max_gap_intervals=resolved_max_gap, data_source='proxy')
+    longest = dataguards.longest_segment(segments)
+
+    data_quality_text = _data_quality_block(
+        symbol, interval, candles, repair_report, offending,
+        segments=segments, segments_to_run=[longest],
+        max_gap_intervals=resolved_max_gap, data_source='proxy')
+
+    seg_candles = candles[longest.start_idx:longest.end_idx + 1]
+    candle_time_idx = {c['time']: i for i, c in enumerate(seg_candles)}
+    return seg_candles, candle_time_idx, data_quality_text
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # MAIN
@@ -101,25 +158,20 @@ def main():
             continue
 
         signals = load_signals(sig_path)
-        # G3 then G1 (EXECUTION_MODEL.md §4) — same guard behaviour as
-        # analyze.py's main(), via the shared helper (see the import comment
-        # above). G2 (segmentation) is not wired in here: the gap evidence
-        # (task-guards-brief.md) is specific to the venue 4h series analyze.py
-        # handles, not this file's Yahoo/Tier-B 1d instruments.
-        candles, repair_report, offending = _load_and_guard_candles(
-            candle_path, symbol, interval, args.allow_nonpositive)
-        candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
-
-        # Printed unconditionally — clean or not (task-guards-findings-r1.md I3:
-        # the old `if repair_report.bars_repaired:`-guarded NOTE meant "no note"
-        # could mean either "checked, zero repairs" or "the guard never ran";
-        # "a clean series still prints the block — silence is not evidence of
-        # cleanliness"). segments=None: G2 is not wired into this file, so the
-        # block omits the segment-related lines and prints only bars/repairs/
-        # non-positive-if-any (I2's `non-positive bars: N (allowed)`, whenever
-        # `offending` is non-empty — only possible with --allow-nonpositive).
+        # G3 then G1, then G2 (EXECUTION_MODEL.md §4) — same guard behaviour
+        # as analyze.py's main(), via the shared helpers (see the import
+        # comment above and _load_guarded_proxy_series's own docstring for
+        # why G2 IS wired in here now, task-final-wave I5 — the stale claim
+        # this replaced ("the gap evidence is specific to the venue 4h series
+        # analyze.py handles") was false: proxy+1d is EXACTLY the
+        # calendar-gapped daily data resolve_max_gap_intervals's widened
+        # tolerance exists for. Printed unconditionally, clean or not
+        # (task-guards-findings-r1.md I3's invariant) — the block now also
+        # reports the resolved gap tolerance and any discarded segment.
+        candles, candle_time_idx, data_quality_text = _load_guarded_proxy_series(
+            symbol, interval, base_dir, args.allow_nonpositive)
         print()
-        print(_data_quality_block(symbol, interval, candles, repair_report, offending))
+        print(data_quality_text)
 
         if not signals:
             print(f'  Skipping {symbol}: no signals')

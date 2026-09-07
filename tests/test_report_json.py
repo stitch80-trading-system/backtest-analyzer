@@ -88,7 +88,7 @@ def test_portfolio_block_from_a_real_run_portfolio_round_trips_with_datetime_tim
 
     report = report_json.build_report(
         series=[], caps=Caps(), initial_deposit=100_000.0, risk_pct=0.01,
-        portfolio=report_json.build_portfolio_block(portfolio_result), git_sha_value=None,
+        portfolio=report_json.build_portfolio_block(portfolio_result, variant='V1-SL'), git_sha_value=None,
     )
 
     decoded = json.loads(json.dumps(report))  # must not raise despite raw datetime `time` values
@@ -103,6 +103,101 @@ def test_portfolio_block_from_a_real_run_portfolio_round_trips_with_datetime_tim
     assert decoded['portfolio']['equity_curve'][0]['time'] == t0.isoformat()
     assert decoded['portfolio']['equity_curve'][1]['time'] == t1.isoformat()
     assert decoded['portfolio']['metrics']['total'] == 1
+
+
+def test_portfolio_block_carries_variant_and_expressibility_v1_sl_may_gate_capital():
+    """
+    I1 (task-final-wave): a portfolio JSON used to carry no `variant` at all —
+    "someone runs the portfolio on V3-BE1R... and the JSON is structurally
+    indistinguishable from the V1-SL run" — so this pins that a V1-SL portfolio
+    run's block says, in the data itself (not free-text `label`), that it IS
+    V1-SL, IS engine-expressible, and MAY gate capital.
+    """
+    listing = Listing(underlying='AAA', venue='binance', wire_symbol='AAA', family='crypto',
+                       cluster_id='c1', fee_bps=0.0, funding_apr=0.0, funding_sd=1.0,
+                       is_primary=True, costs_modelled=True)
+    t0, t1 = datetime(2024, 1, 1), datetime(2024, 1, 2)
+    signals = [{'time': t0, 'signal': 'BUY', 'signal_type': 'TEST', 'close': 100.0,
+                'sl_price': 90.0, 'sl_strategy': 'ATR_OFFSET', 'sl_pct': None}]
+    candles = [
+        {'time': t0, 'open': 100.0, 'high': 101.0, 'low': 99.0, 'close': 100.0},
+        {'time': t1, 'open': 100.0, 'high': 105.0, 'low': 98.0, 'close': 103.0},
+    ]
+    series_inputs = [SeriesInput('AAA', '4h', listing, signals, candles)]
+    portfolio_result = run_portfolio(series_inputs, VARIANTS['V1-SL'])
+
+    block = report_json.build_portfolio_block(portfolio_result, variant='V1-SL')
+
+    assert block['variant'] == 'V1-SL'
+    assert block['engine_expressible'] is True
+    assert block['may_gate_capital'] is True
+    json.dumps(block)  # still round-trips
+
+
+def test_portfolio_block_v3_be1r_may_not_gate_capital_even_though_it_ran():
+    """
+    I1's exact failure scenario: EXECUTION_MODEL.md §0 says V3-BE1R (a research
+    variant) may not gate capital on any tier — a portfolio block built from a
+    V3-BE1R run must say so itself, not rely on a reader knowing which
+    --variant flag produced this file. Same _expressibility formula as
+    build_variant_entry (task-final-wave I1) — not a special case for
+    portfolio blocks.
+    """
+    listing = Listing(underlying='AAA', venue='binance', wire_symbol='AAA', family='crypto',
+                       cluster_id='c1', fee_bps=0.0, funding_apr=0.0, funding_sd=1.0,
+                       is_primary=True, costs_modelled=True)
+    t0, t1 = datetime(2024, 1, 1), datetime(2024, 1, 2)
+    signals = [{'time': t0, 'signal': 'BUY', 'signal_type': 'TEST', 'close': 100.0,
+                'sl_price': 90.0, 'sl_strategy': 'ATR_OFFSET', 'sl_pct': None}]
+    candles = [
+        {'time': t0, 'open': 100.0, 'high': 101.0, 'low': 99.0, 'close': 100.0},
+        {'time': t1, 'open': 100.0, 'high': 105.0, 'low': 98.0, 'close': 103.0},
+    ]
+    series_inputs = [SeriesInput('AAA', '4h', listing, signals, candles)]
+    portfolio_result = run_portfolio(series_inputs, VARIANTS['V3-BE1R'])
+
+    block = report_json.build_portfolio_block(portfolio_result, variant='V3-BE1R')
+
+    assert block['variant'] == 'V3-BE1R'
+    assert block['engine_expressible'] is False
+    assert block['may_gate_capital'] is False
+
+
+def test_build_run_block_carries_variant_symbols_interval():
+    """
+    I1: portfolio.py's CLI is single-variant, single-interval, over an explicit
+    --symbols list (EXECUTION_MODEL.md §5) — before this fix, build_run_block
+    recorded none of the three.
+    """
+    run = report_json.build_run_block(
+        Caps(), initial_deposit=100_000.0, risk_pct=0.01,
+        variant='V3-BE1R', symbols=['BTCUSDT', 'ETHUSDT'], interval='4h',
+    )
+    assert run['variant'] == 'V3-BE1R'
+    assert run['symbols'] == ['BTCUSDT', 'ETHUSDT']
+    assert run['interval'] == '4h'
+
+
+def test_build_run_block_variant_symbols_interval_default_to_none():
+    """analyze.py's --json-out run has no single variant/interval to report (six
+    variants, two intervals) — None, never guessed, same convention as
+    universe_version."""
+    run = report_json.build_run_block(Caps(), initial_deposit=100_000.0, risk_pct=0.01)
+    assert run['variant'] is None
+    assert run['symbols'] is None
+    assert run['interval'] is None
+
+
+def test_build_report_threads_variant_symbols_interval_into_the_run_block():
+    """build_report (the caller-facing entry point) must actually forward these
+    to build_run_block, not just accept and drop them."""
+    report = report_json.build_report(
+        series=[], caps=Caps(), initial_deposit=100_000.0, risk_pct=0.01,
+        variant='V1-SL', symbols=['BTCUSDT'], interval='4h', git_sha_value=None,
+    )
+    assert report['run']['variant'] == 'V1-SL'
+    assert report['run']['symbols'] == ['BTCUSDT']
+    assert report['run']['interval'] == '4h'
 
 
 def test_portfolio_metrics_carries_data_source_venue():
@@ -129,7 +224,7 @@ def test_portfolio_metrics_carries_data_source_venue():
     series_inputs = [SeriesInput('AAA', '4h', listing, signals, candles)]
 
     portfolio_result = run_portfolio(series_inputs, VARIANTS['V1-SL'])
-    block = report_json.build_portfolio_block(portfolio_result)
+    block = report_json.build_portfolio_block(portfolio_result, variant='V1-SL')
 
     assert block['metrics']['data_source'] == 'venue'
     assert block['metrics']['costs_modelled'] is True  # compute_stats' own field, untouched
@@ -190,7 +285,7 @@ def test_infinite_profit_factor_in_portfolio_metrics_is_also_sanitized():
     portfolio_result = run_portfolio(series_inputs, VARIANTS['V1-SL'])
     assert portfolio_result['metrics']['profit_factor'] == float('inf')
 
-    block = report_json.build_portfolio_block(portfolio_result)
+    block = report_json.build_portfolio_block(portfolio_result, variant='V1-SL')
     text = json.dumps(block)
     assert 'Infinity' not in text
     assert block['metrics']['profit_factor'] is None

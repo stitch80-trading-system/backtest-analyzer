@@ -122,13 +122,24 @@ def _caps_dict(caps):
             'max_positions_per_cluster': caps.max_positions_per_cluster}
 
 
-def build_run_block(caps, initial_deposit, risk_pct, universe_version=None, git_sha_value=None):
+def build_run_block(caps, initial_deposit, risk_pct, universe_version=None, git_sha_value=None,
+                     variant=None, symbols=None, interval=None):
     """
     The `run` block (EXECUTION_MODEL.md §6). `git_sha_value`: pass an already-
     resolved value (e.g. from this module's own git_sha()) — None here means
     "unavailable", exactly like git_sha() itself returns, so a caller in a repo
     with no git simply passes None through rather than this function fabricating
     one.
+
+    `variant`/`symbols`/`interval` (task-final-wave I1): a portfolio.py run is
+    single-variant and single-interval by construction (EXECUTION_MODEL.md §5),
+    over an explicit `--symbols` list — before this fix, none of that reached
+    the JSON at all, so a V3-BE1R run's only trace of which variant it was
+    stayed free text in a `label`. All three default to None for a caller with
+    no single answer (analyze.py's --json-out run sweeps six variants across
+    two intervals for one symbol; it passes `symbols=[symbol]` but leaves
+    `variant`/`interval` None, the same "not applicable, never guessed"
+    convention `universe_version` already uses).
     """
     return {
         'generated_at': _now_iso(),
@@ -139,6 +150,9 @@ def build_run_block(caps, initial_deposit, risk_pct, universe_version=None, git_
             'caps': _caps_dict(caps),
         },
         'universe_version': universe_version,
+        'variant': variant,
+        'symbols': symbols,
+        'interval': interval,
     }
 
 
@@ -152,16 +166,33 @@ def _iso(value):
     return value.isoformat() if hasattr(value, 'isoformat') else value
 
 
+def _expressibility(name, data_source):
+    """
+    (engine_expressible, may_gate_capital) for a variant `name`, given the
+    series' `data_source` — ONE formula (task-final-wave I1), shared by
+    build_variant_entry below AND build_portfolio_block, so a portfolio
+    block's variant-gating can never drift from a series block's: both call
+    this, neither special-cases capital-gating on its own.
+
+    `engine_expressible` is True only for V1-SL. `may_gate_capital` is
+    `engine_expressible AND data_source == 'venue'`, so a proxy series
+    (data_source == 'proxy') carries may_gate_capital: false UNCONDITIONALLY,
+    for every variant including V1-SL, regardless of tier or signal count
+    (task-5-6-brief.md) — there is no input this formula can be given that
+    makes a proxy series' block read True.
+    """
+    engine_expressible = name in ENGINE_EXPRESSIBLE_VARIANTS
+    may_gate_capital = engine_expressible and data_source == 'venue'
+    return engine_expressible, may_gate_capital
+
+
 def build_variant_entry(name, stats, data_source):
     """
     One `variants[]` element for a series entry (EXECUTION_MODEL.md §6 / §0).
 
-    `engine_expressible` is True only for V1-SL. `may_gate_capital` is
-    `engine_expressible AND data_source == 'venue'` — a single formula, not a
-    special-cased branch, so a proxy series (data_source == 'proxy') carries
-    may_gate_capital: false UNCONDITIONALLY, for every variant including V1-SL,
-    regardless of tier or signal count (task-5-6-brief.md) — there is no input
-    this formula can be given that makes a proxy series' block read True.
+    `engine_expressible`/`may_gate_capital` come from `_expressibility` — see
+    its docstring; this function no longer computes them inline (task-final-
+    wave I1) so build_portfolio_block can share the exact same formula.
 
     `stats` is compute_stats()'s own return, embedded as `metrics` unchanged
     except for one added field, `data_source` (compute_stats already sets
@@ -171,8 +202,7 @@ def build_variant_entry(name, stats, data_source):
     function passes that through as `metrics: null` rather than inventing a
     zero-trade metrics shape compute_stats doesn't produce.
     """
-    engine_expressible = name in ENGINE_EXPRESSIBLE_VARIANTS
-    may_gate_capital = engine_expressible and data_source == 'venue'
+    engine_expressible, may_gate_capital = _expressibility(name, data_source)
 
     if stats is not None:
         metrics = dict(stats)
@@ -274,7 +304,7 @@ def _sanitize(value):
     return value
 
 
-def build_portfolio_block(portfolio_result):
+def build_portfolio_block(portfolio_result, variant):
     """
     The `portfolio` block (EXECUTION_MODEL.md §6) from portfolio.run_portfolio()'s
     return dict — every field carried through, `time`-bearing structures
@@ -290,13 +320,28 @@ def build_portfolio_block(portfolio_result):
     built from venue-sourced series. `metrics` stays None (compute_stats' own
     "zero trades" convention) when there were none, rather than a data_source
     added onto a None.
+
+    `variant` (task-final-wave I1): the VARIANTS name every series in this run
+    was played through (e.g. 'V3-BE1R') — required, not defaulted, because a
+    portfolio block with no variant recorded is structurally indistinguishable
+    from any other variant's run, and EXECUTION_MODEL.md §0 says V3-BE1R (and
+    every variant but V1-SL) may not gate capital on any tier: a reader must be
+    able to tell WHICH run this is without falling back to free-text `label`
+    parsing. `engine_expressible`/`may_gate_capital` come from the SAME
+    `_expressibility` formula build_variant_entry uses, with data_source='venue'
+    hardcoded for the same reason `metrics['data_source']` is above.
     """
     metrics = portfolio_result['metrics']
     if metrics is not None:
         metrics = dict(metrics)
         metrics['data_source'] = 'venue'
 
+    engine_expressible, may_gate_capital = _expressibility(variant, 'venue')
+
     return {
+        'variant': variant,
+        'engine_expressible': engine_expressible,
+        'may_gate_capital': may_gate_capital,
         'caps': _sanitize(portfolio_result['caps']),
         'equity_curve': _sanitize(portfolio_result['equity_curve']),
         'trades': _sanitize(portfolio_result['trades']),
@@ -310,7 +355,7 @@ def build_portfolio_block(portfolio_result):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def build_report(series, caps, initial_deposit, risk_pct, portfolio=None,
-                  universe_version=None, git_sha_value=...):
+                  universe_version=None, git_sha_value=..., variant=None, symbols=None, interval=None):
     """
     The full consolidated object (EXECUTION_MODEL.md §6): `run`, `series[]` (each
     already carrying its own `variants[]` — see build_series_entry), and
@@ -320,6 +365,11 @@ def build_report(series, caps, initial_deposit, risk_pct, portfolio=None,
     `git_sha_value`: defaults to calling this module's own git_sha() (against the
     real repo); pass an explicit value (including None, to simulate "unavailable")
     to override — see test_report_json.py's git-unavailable case.
+
+    `variant`/`symbols`/`interval` (task-final-wave I1): passed straight through
+    to build_run_block — see its docstring. Kept as this function's own
+    parameters (rather than making a caller build the `run` block itself) so
+    every caller keeps assembling the report through this one function.
 
     The result is a plain dict of JSON-native types (str/int/float/bool/None/
     dict/list only) — `series`/`portfolio` are sanitized defensively even though
@@ -331,7 +381,8 @@ def build_report(series, caps, initial_deposit, risk_pct, portfolio=None,
     resolved_git_sha = git_sha() if git_sha_value is ... else git_sha_value
 
     report = {
-        'run': build_run_block(caps, initial_deposit, risk_pct, universe_version, resolved_git_sha),
+        'run': build_run_block(caps, initial_deposit, risk_pct, universe_version, resolved_git_sha,
+                                variant=variant, symbols=symbols, interval=interval),
         'series': _sanitize(series),
     }
     if portfolio is not None:

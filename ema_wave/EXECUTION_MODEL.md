@@ -102,8 +102,9 @@ fee_cost = (fee_bps_roundtrip / 2 / 10_000) * (entry_price + exit_price) * size
 Charging the whole round trip at exit would misprice any trade whose exit notional differs
 materially from its entry notional — which is every trend trade that worked.
 
-**Funding.** `funding_apr_pct` is annualised. Accrue per bar held, on position notional,
-signed by side — a long pays a positive rate, a short receives it:
+**Funding.** `funding_apr_pct` is annualised and **signed** — it is genuinely negative for
+some real listings (`ATOMUSDT = -8.7%`, one of the ten portfolio names), never assumed
+positive. Accrue per bar held, on position notional, sign-adjusted by side:
 
 ```
 bar_rate     = funding_apr_pct / 100 * bar_hours / (365 * 24)
@@ -111,7 +112,9 @@ funding_cost = sum over bars e+1..exit of  sign * bar_rate * price_at_bar_close 
 ```
 
 Bars `e+1 .. exit` inclusive; the entry bar accrues nothing because the position opens at its
-close. `sign = +1` for a long, `-1` for a short.
+close. `sign = +1` for a long, `-1` for a short — applied to `bar_rate`'s own sign, so a long
+pays only when `funding_apr_pct` is positive; on a negative-`funding_apr_pct` listing
+(ATOMUSDT), that same `sign = +1` makes a long **receive**, and a short pay.
 
 `funding_apr_pct` is a 14-day average snapshot taken 2026-09-02, applied flat across history.
 That is a known approximation and every report states it.
@@ -215,12 +218,24 @@ only** — cross-instrument comparability is what it buys, and it is not a portf
 Consolidated JSON, one object:
 
 ```
-run       { generated_at, git_sha, config{...}, universe_version, initial_deposit }
+run       { generated_at, git_sha, config{initial_deposit, risk_pct, caps{...}}, universe_version,
+            variant, symbols, interval }
 series[]  { symbol, interval, data_source, tier, bars, first_bar, last_bar,
             segments_discarded, ohlc_repairs, skipped_unusable_stop_v1_sl }
 variants[] per series { name, engine_expressible: bool, may_gate_capital: bool, metrics{...} }
-portfolio { caps{...}, equity_curve[], trades[], rejected_signals[], metrics{...} }
+portfolio { variant, engine_expressible: bool, may_gate_capital: bool, caps{...}, equity_curve[],
+            trades[], rejected_signals[], metrics{...} }
 ```
+
+`run.variant`/`run.interval` are the single VARIANTS name and interval a portfolio.py run used
+(it is single-variant, single-interval by construction — §5); `run.symbols` is its `--symbols`
+list. All three are `null` for analyze.py's own --json-out run, which has no single answer (six
+variants, two intervals, one symbol) — never guessed, same convention as `universe_version`.
+
+`portfolio.variant`/`.engine_expressible`/`.may_gate_capital` use the SAME formula
+`variants[].engine_expressible`/`.may_gate_capital` does (§0) — a portfolio JSON must say which
+variant it is and whether it may gate capital in the data itself, not leave a reader to infer it
+from a free-text `label` or from which `--variant` flag happened to produce the file.
 
 `segments_discarded` is an integer count of discarded segments, not a list of segment
 descriptors — `null` means the guards have not run, `0` means they ran and discarded none.

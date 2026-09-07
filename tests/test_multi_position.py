@@ -119,7 +119,10 @@ def test_entry_bar_is_never_stop_checked():
     trade = trades[0]
     assert 'Stopped' not in trade['status']
     assert trade['close_price'] == 102
-    assert trade['status'] == 'End of data'
+    # 'Open (EOD)', not 'End of data' (task-final-wave graduated fix: one
+    # status word across all three engines — run_single_position already used
+    # 'Open (EOD)', and this engine's own divergence from it is how I4 happened).
+    assert trade['status'] == 'Open (EOD)'
     assert skipped == 0
 
 
@@ -258,3 +261,58 @@ def test_compute_stats_reads_honest_exit_chronology_not_entry_chronology():
     assert stats['final_equity'] == pytest.approx(101_000.0)
     assert stats['return_pct'] == pytest.approx(1.0)
     assert stats['max_dd_pct'] == pytest.approx(1.0)
+
+
+def test_equity_and_pnl_pct_are_a_correct_cumulative_walk_across_two_closes():
+    """
+    M1 (task-final-wave): run_multi_position now re-derives `equity`/
+    `pnl_pct` from INITIAL_DEPOSIT after sorting by exit_time, the same N1
+    fix portfolio.run_portfolio's own re-derivation applies — "the third
+    instance of this branch's recurring failure mode: a fix applied to one
+    engine and not its twin." Reuses the C2 fixture (B closes first at t=3, A
+    closes last at t=4) and pins the exact cumulative walk INCLUDING fees, so
+    a mistake in the re-derivation itself (e.g. using post-close equity as
+    its own pre-close base, or not resetting the walk to INITIAL_DEPOSIT)
+    would be caught even though — as task-final-wave M1 itself notes — this
+    engine's OWN append order is already provably exit-time-sorted for a
+    single walked series (verified by mutation: deleting the re-derivation
+    block changes no assertion's outcome here, because append order already
+    equals sorted order; the block is defense-in-depth, matching
+    run_portfolio's explicit style, not a live-bug fix for this engine).
+    """
+    signals = [
+        signal(0, 'BUY', close=100, sl=80),   # position A: dist=20 -> pos_size=(100_000*0.01)/20=50
+        signal(2, 'BUY', close=102, sl=94),   # position B: same side -> accumulates; dist=8 -> pos_size=1000/8=125
+    ]
+    candles = [
+        bar(0, o=100, h=101, l=99, c=100),    # A's entry bar
+        bar(1, o=100, h=102, l=98, c=101),    # quiet bar, A survives
+        bar(2, o=101, h=103, l=100, c=102),   # B's entry bar
+        bar(3, o=100, h=101, l=90, c=93),     # B stops out at 94 (loss)
+        bar(4, o=100, h=141, l=93, c=140),    # A's last bar -> EOD win at close=140
+    ]
+    candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
+
+    trades, skipped = run_multi_position(signals, candles, candle_time_idx, use_sl=True, be_at_r=None,
+                                          listing=COST_LISTING, interval='4h')
+
+    assert skipped == 0
+    pos_a = next(t for t in trades if t['entry'] == 100)
+    pos_b = next(t for t in trades if t['entry'] == 102)
+    assert (pos_b['exit_time'], pos_a['exit_time']) == (3, 4)  # B closes first
+    assert [t['entry'] for t in trades] == [102, 100]          # returned list is exit-ordered
+
+    # Cumulative walk from INITIAL_DEPOSIT, in the RETURNED (exit-time) order —
+    # never touching pos_size/gross_pnl/fee_cost/funding_cost.
+    eq = INITIAL_DEPOSIT
+    for t in trades:
+        eq += t['pnl']
+        assert t['equity'] == pytest.approx(eq)
+    assert trades[-1]['equity'] == pytest.approx(INITIAL_DEPOSIT + sum(t['pnl'] for t in trades))
+
+    # pnl_pct is relative to the equity JUST BEFORE this trade's own pnl, not
+    # the final total and not INITIAL_DEPOSIT unconditionally.
+    running = INITIAL_DEPOSIT
+    for t in trades:
+        assert t['pnl_pct'] == pytest.approx((t['pnl'] / running) * 100)
+        running += t['pnl']
