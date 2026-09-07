@@ -16,6 +16,16 @@ reads: underlying, venue, wire_symbol, family, cluster, fee_bps_roundtrip,
 funding_apr_pct, funding_sd, is_primary. Zero, one, or more than one row is
 all valid to return — turning "more than one" into UnknownListing is
 lookup()'s job, not the store's.
+
+psycopg2 is imported lazily, below — it's only needed by PostgresStore, and
+only once one is actually constructed (REGISTRY_DSN set). registry.py:22 does
+`import registry_store` unconditionally, so a hard module-level `import
+psycopg2` here would make psycopg2 a required dependency of every one of
+registry.py's callers, even ones that only ever use CsvStore — directly
+contradicting registry.py's own docstring, which promises the CSV store is
+"kept for anyone running without a database". CsvStore and lookup()'s CSV
+path must work with psycopg2 absent; PostgresStore.__init__ is where a
+missing psycopg2 turns into a clear, actionable error instead.
 """
 
 import csv
@@ -23,8 +33,13 @@ import os
 from pathlib import Path
 from typing import Protocol
 
-import psycopg2
-import psycopg2.extras
+try:
+    import psycopg2
+    import psycopg2.extras
+    _PSYCOPG2_IMPORT_ERROR = None
+except ImportError as exc:
+    psycopg2 = None
+    _PSYCOPG2_IMPORT_ERROR = exc
 
 
 class Store(Protocol):
@@ -86,6 +101,24 @@ class PostgresStore:
     """
 
     def __init__(self, dsn: str):
+        """
+        Raises immediately, before any connection is attempted, if psycopg2
+        couldn't be imported (see the module docstring) — the earliest point
+        this store is ever touched, since registry._store() constructs one
+        and hands it straight to lookup(). A clear, actionable ImportError
+        naming the missing package, not the bare ModuleNotFoundError that
+        would otherwise surface later from deep inside rows()'s query, and
+        never a silent fallback to CsvStore: REGISTRY_DSN being set is an
+        explicit instruction to read the live registry, and silently
+        substituting the CSV instead is exactly the class of defect
+        EXECUTION_MODEL.md §3 exists to rule out.
+        """
+        if psycopg2 is None:
+            raise ImportError(
+                "REGISTRY_DSN is set, which selects PostgresStore, but the "
+                "'psycopg2-binary' package is not installed. Install it "
+                "with: pip install psycopg2-binary"
+            ) from _PSYCOPG2_IMPORT_ERROR
         self._dsn = dsn
 
     def rows(self, venue: str, wire_symbol: str) -> list[dict]:

@@ -19,6 +19,7 @@ database at all — see EMPTY_DB_DSN below for why.
 import csv
 import os
 import re
+import sys
 import unittest.mock as mock
 from pathlib import Path
 
@@ -267,3 +268,116 @@ def test_store_selection_defaults_to_csv_when_no_dsn_is_set(monkeypatch):
     """Backwards compatibility: an operator with no REGISTRY_DSN keeps today's behaviour."""
     monkeypatch.delenv('REGISTRY_DSN', raising=False)
     assert isinstance(registry._store(), registry_store.CsvStore)
+
+
+# --- Fix round 1: psycopg2 must be a lazy dependency of PostgresStore only ---
+#
+# task-4-findings-r1.md's Important finding: registry.py:22 does `import
+# registry_store` unconditionally, and registry_store.py used to `import
+# psycopg2` at module level -- so `import registry` failed outright with
+# psycopg2 absent, breaking the CSV-only path this module's own docstring
+# promises to keep working ("kept for anyone running without a database"),
+# and taking every one of registry.py's 11 caller modules down with it. The
+# two tests below prove both halves of the fix: the CSV path survives with
+# psycopg2 genuinely unimportable, and REGISTRY_DSN set without psycopg2
+# raises a clear, named error rather than a bare ModuleNotFoundError or a
+# silent fallback to CsvStore.
+
+
+class _Psycopg2Blocker:
+    """
+    A sys.meta_path finder that makes `import psycopg2` (and any submodule)
+    fail, using find_spec -- NOT the older find_module, which was removed in
+    Python 3.13; a blocker written against find_module is silently ignored by
+    the import system, which would make these tests pass without actually
+    blocking anything.
+    """
+
+    def find_spec(self, name, path=None, target=None):
+        if name == 'psycopg2' or name.startswith('psycopg2.'):
+            raise ImportError(f'No module named {name!r}')
+        return None
+
+
+@pytest.fixture
+def psycopg2_blocked():
+    """
+    Installs the blocker above and evicts psycopg2, registry and
+    registry_store from sys.modules first, so the `import registry` /
+    `import registry_store` a test does next genuinely re-executes their
+    module-level code under the blocker -- rather than returning the copies
+    this test file already imported at collection time, already bound to a
+    real psycopg2. Restores sys.meta_path and sys.modules to their exact
+    prior state in the finally, so a blocked psycopg2 cannot leak into any
+    other test in this suite (the module-level `registry` / `registry_store`
+    names this file itself imported are never touched -- only sys.modules'
+    cache entries are, and only for the duration of one test).
+    """
+    module_names = ('psycopg2', 'psycopg2.extras', 'registry', 'registry_store')
+    saved = {name: sys.modules.get(name) for name in module_names}
+    for name in module_names:
+        sys.modules.pop(name, None)
+
+    blocker = _Psycopg2Blocker()
+    sys.meta_path.insert(0, blocker)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(blocker)
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+
+def test_csv_lookup_survives_without_psycopg2(psycopg2_blocked, monkeypatch):
+    """
+    With psycopg2 genuinely blocked, a fresh `import registry` (and the
+    `import registry_store` it does unconditionally) must still succeed, and
+    a real lookup() against the real seed CSV must still resolve correctly --
+    not merely "the module imported", the actual CSV-backed answer.
+    """
+    with pytest.raises(ImportError):
+        import psycopg2  # noqa: F401 -- proves the blocker actually blocks
+
+    import registry as fresh_registry
+    import registry_store as fresh_registry_store
+
+    assert fresh_registry_store.psycopg2 is None
+
+    monkeypatch.delenv('REGISTRY_DSN', raising=False)
+    monkeypatch.delenv('TRADING_REGISTRY_CSV', raising=False)
+    listing = fresh_registry.lookup('BTCUSDT', 'venue')
+    assert listing.venue == 'binance'
+    assert listing.wire_symbol == 'BTC'
+    assert listing.fee_bps == 10.0
+
+
+def test_registry_dsn_set_without_psycopg2_raises_named_error_not_a_fallback(psycopg2_blocked, monkeypatch):
+    """
+    REGISTRY_DSN set + psycopg2 unavailable must raise a clear, actionable
+    error naming the missing package -- checked here by asserting the raised
+    exception is exactly ImportError (never the bare ModuleNotFoundError a
+    query deep inside rows() would otherwise raise) and that its message
+    names both the package and how to install it -- and must never silently
+    return a CsvStore instead (a backtest quietly reading a stale CSV instead
+    of the registry it was told to use is the Phase 6 failure exactly).
+    """
+    with pytest.raises(ImportError):
+        import psycopg2  # noqa: F401 -- proves the blocker actually blocks
+
+    import registry as fresh_registry
+    import registry_store as fresh_registry_store
+
+    assert fresh_registry_store.psycopg2 is None
+
+    monkeypatch.setenv('REGISTRY_DSN', 'postgresql://irrelevant/db')
+    monkeypatch.delenv('TRADING_REGISTRY_CSV', raising=False)
+
+    with pytest.raises(ImportError) as exc_info:
+        fresh_registry._store()
+
+    assert type(exc_info.value) is ImportError  # not a bare ModuleNotFoundError
+    assert 'psycopg2' in str(exc_info.value)
+    assert 'pip install' in str(exc_info.value)
