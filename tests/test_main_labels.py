@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 import matplotlib.pyplot as plt
 import pytest
 
+import report_json
 from conftest import bar, signal
 
 from analyze import (
@@ -741,7 +742,7 @@ def test_build_series_report_entry_wires_variant_stats_and_data_quality_together
     skipped_by_variant = {'V1-SL': 3, 'V3-BE1R': 0}
 
     entry = _build_series_report_entry(
-        'NOTASYMBOL', '4h', 'venue', candles, all_stats,
+        'NOTASYMBOL', 'NOTASYMBOL', '4h', 'venue', candles, all_stats,
         repair_report, segments, segments, skipped_by_variant,
     )
 
@@ -772,11 +773,11 @@ def test_build_series_report_entry_skipped_unusable_stop_is_v1_sl_specifically()
     all_stats = [('V1-SL', _fake_stats()), ('V2-NoSL', _fake_stats())]
 
     entry_a = _build_series_report_entry(
-        'NOTASYMBOL', '4h', 'venue', candles, all_stats, repair_report, segments, segments,
+        'NOTASYMBOL', 'NOTASYMBOL', '4h', 'venue', candles, all_stats, repair_report, segments, segments,
         skipped_by_variant={'V1-SL': 7, 'V2-NoSL': 1},
     )
     entry_b = _build_series_report_entry(
-        'NOTASYMBOL', '4h', 'venue', candles, all_stats, repair_report, segments, segments,
+        'NOTASYMBOL', 'NOTASYMBOL', '4h', 'venue', candles, all_stats, repair_report, segments, segments,
         skipped_by_variant={'V1-SL': 1, 'V2-NoSL': 7},
     )
 
@@ -793,7 +794,7 @@ def test_build_series_report_entry_segments_discarded_null_when_guards_not_passe
     repair_report = RepairReport(bars_checked=2, bars_repaired=0, first_examples=[])
 
     entry = _build_series_report_entry(
-        'NOTASYMBOL', '4h', 'venue', candles, [('V1-SL', _fake_stats())],
+        'NOTASYMBOL', 'NOTASYMBOL', '4h', 'venue', candles, [('V1-SL', _fake_stats())],
         repair_report, segments=None, segments_to_run=None, skipped_by_variant={'V1-SL': 0},
     )
 
@@ -833,7 +834,7 @@ def test_build_series_report_entry_with_segment_label_disambiguates_across_segme
         symbol_label = _segment_label('BTCUSDT', seg_num, segments)
         seg_candles = all_candles[seg.start_idx:seg.end_idx + 1]
         entries.append(_build_series_report_entry(
-            symbol_label, '4h', 'venue', seg_candles, all_stats,
+            symbol_label, 'BTCUSDT', '4h', 'venue', seg_candles, all_stats,
             repair_report, segments, segments, skipped_by_variant,
         ))
 
@@ -841,6 +842,41 @@ def test_build_series_report_entry_with_segment_label_disambiguates_across_segme
     assert entries[1]['symbol'] == 'BTCUSDT_seg2'
     # The exact bug this pins: passing the bare 'BTCUSDT' for both would collide.
     assert (entries[0]['symbol'], entries[0]['interval']) != (entries[1]['symbol'], entries[1]['interval'])
+
+
+def test_build_series_report_entry_tier_lookup_uses_the_real_symbol_not_the_segment_label(monkeypatch):
+    """
+    B2 (task-final-wave-findings-r2.md): under --segment all, `symbol` here is
+    `symbol_label` (M3, above — 'BTCUSDT_seg2'-shaped), which has no row in the
+    coverage CSV and used to be what tier lookup keyed on too, silently
+    returning None for every segment past the first. portfolio.py's own tier
+    lookup (_load_portfolio_series, portfolio.py:681) already keys on the real
+    symbol; `series[].tier` is one JSON field two producers must not disagree
+    on. Faking `report_json.lookup_tier` itself (rather than pointing it at a
+    fixture CSV via its own `csv_path` kwarg, which this call site never
+    threads through) keeps this independent of the real coverage CSV's
+    contents, and proves which argument actually reaches it.
+    """
+    seen_symbols = []
+
+    def fake_lookup_tier(symbol, interval):
+        seen_symbols.append(symbol)
+        return 'A' if symbol == 'BTCUSDT' else None
+
+    monkeypatch.setattr(report_json, 'lookup_tier', fake_lookup_tier)
+
+    candles = [bar(datetime(2024, 1, 1) + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(3)]
+    repair_report = RepairReport(bars_checked=3, bars_repaired=0, first_examples=[])
+    segments = segment_series(candles, '4h', data_source='venue')
+
+    entry = _build_series_report_entry(
+        'BTCUSDT_seg2', 'BTCUSDT', '4h', 'venue', candles, [('V1-SL', _fake_stats())],
+        repair_report, segments, segments, {'V1-SL': 0},
+    )
+
+    assert entry['symbol'] == 'BTCUSDT_seg2'  # unchanged: still the disambiguating label (M3)
+    assert entry['tier'] == 'A'               # looked up by the REAL symbol, not the label
+    assert seen_symbols == ['BTCUSDT']        # lookup_tier was never asked about the segment label
 
 
 def test_build_series_report_entry_single_segment_keeps_the_bare_symbol():
@@ -854,7 +890,7 @@ def test_build_series_report_entry_single_segment_keeps_the_bare_symbol():
 
     symbol_label = _segment_label('BTCUSDT', 1, segments)
     entry = _build_series_report_entry(
-        symbol_label, '4h', 'venue', candles, [('V1-SL', _fake_stats())],
+        symbol_label, 'BTCUSDT', '4h', 'venue', candles, [('V1-SL', _fake_stats())],
         repair_report, segments, segments, {'V1-SL': 0},
     )
     assert entry['symbol'] == 'BTCUSDT'

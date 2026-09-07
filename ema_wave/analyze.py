@@ -286,6 +286,13 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
     trades = []
     skipped_unusable_stop = 0
 
+    # B1 (task-final-wave-findings-r2.md): indexed once, by time, exactly like
+    # run_multi_position's `signal_at` (:582) and portfolio.py's `signal_of[symbol]`
+    # (:356) — see the in-loop comment below for why a per-position "next signal in
+    # list order" lookahead (I4's original approach) is not the same mechanism and
+    # is not equivalent to this.
+    signal_at = {s['time']: s for s in signals}
+
     for sig_idx, sig in enumerate(signals):
         entry_price = sig['close']
         side = sig['signal']
@@ -299,8 +306,6 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
         start_idx = candle_time_idx.get(sig['time'])
         if start_idx is None:
             continue
-
-        next_sig_time = signals[sig_idx + 1]['time'] if sig_idx + 1 < len(signals) else None
 
         # Position sizing. An unusable stop on a stop-using variant rejects the
         # trade outright (EXECUTION_MODEL.md §1) rather than silently resizing it.
@@ -332,22 +337,24 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
         for ci in range(start_idx + 1, len(candles)):
             c = candles[ci]
             is_last_bar = (ci == len(candles) - 1)
-            # I4 (task-final-wave): exact equality, never `>=`. The old
-            # `c['time'] >= next_sig_time` treated the FIRST bar at/after a
-            # missing signal time as if the signal fired ON that (wrong,
-            # later) bar — so a signal whose own bar is absent from `candles`
-            # (e.g. inside a G2-discarded gap) still closed the position, one
-            # bar late, at a bar the segment never actually included. Every
-            # `c` here is drawn from `candles` itself (this loop only ever
-            # visits bars that exist in it), so `c['time'] == next_sig_time`
-            # is true if and only if next_sig_time is genuinely in
-            # candle_time_idx for THIS bar — a signal in a discarded span can
-            # never match any `c['time']` at all, and the position simply
-            # stays open past it, exactly like run_multi_position's
-            # `signal_at.get(c_time)` and portfolio.py's
-            # `candle_index_of[symbol].get(t)` already do (I4 ruling: the
-            # multi/portfolio behaviour is correct; this engine adopts it).
-            signal_on_bar = next_sig_time is not None and c['time'] == next_sig_time
+            # B1 (task-final-wave-findings-r2.md): looked up fresh on every bar,
+            # exactly like run_multi_position's `signal_at.get(c_time)` (:588) and
+            # portfolio.py's `signal_of[symbol].get(t)` (:420) — NOT I4's original
+            # `next_sig_time = signals[sig_idx + 1]['time']`, computed once per
+            # position and compared with `==`. That single-signal lookahead was
+            # only ever checked against ONE fixed timestamp (whichever signal
+            # happened to be sig_idx+1) and was never advanced inside this loop —
+            # so a signal whose own bar is absent from `candles` (e.g. inside a
+            # G2-discarded gap) didn't just fail to close the position on ITS OWN
+            # bar (the intended fix), it pinned `next_sig_time` to a timestamp no
+            # bar would ever match, silently disabling every LATER signal as an
+            # exit trigger for the rest of this position's life too — while those
+            # same later signals still opened their own (overlapping) positions in
+            # the outer loop below. A fresh `signal_at.get(c['time'])` on every bar
+            # has no such lookahead to go stale: it finds whichever real signal-bar
+            # comes first, however many missing-bar signals preceded it.
+            sig_here = signal_at.get(c['time'])
+            signal_on_bar = sig_here is not None
             held_closes.append(c['close'])
 
             exit_event = resolve_bar_exit(c, side, current_sl, signal_on_bar, is_last_bar)
@@ -360,7 +367,11 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
                 elif exit_event.reason == 'stop':
                     status = 'Stopped at breakeven' if _is_breakeven(entry_price, current_sl) else 'Stopped out'
                 elif exit_event.reason == 'signal':
-                    next_side = signals[sig_idx + 1]['signal'] if sig_idx + 1 < len(signals) else None
+                    # `sig_here`, not `signals[sig_idx + 1]` — the signal that
+                    # actually fired on THIS bar (found via signal_at above) is
+                    # not necessarily sig_idx+1 once any earlier signal in
+                    # between was skipped for having no bar of its own (B1).
+                    next_side = sig_here['signal'] if sig_here else None
                     if next_side and next_side != side:
                         status = 'Closed by opposite signal'
                     else:
@@ -1014,7 +1025,7 @@ def _segment_signal_counts(signals, seg_candle_time_idx):
     out_of_segment = sum(1 for s in signals if s['time'] not in seg_candle_time_idx)
     return len(signals) - out_of_segment, out_of_segment
 
-def _build_series_report_entry(symbol, interval, data_source, seg_candles, all_stats,
+def _build_series_report_entry(symbol, real_symbol, interval, data_source, seg_candles, all_stats,
                                 repair_report, segments, segments_to_run, skipped_by_variant):
     """
     task 6.6 (EXECUTION_MODEL.md §6): one `series[]` entry (with its own nested
@@ -1034,13 +1045,24 @@ def _build_series_report_entry(symbol, interval, data_source, seg_candles, all_s
     metrics block cannot mis-attribute it silently) — see
     report_json.build_series_entry's own docstring for the full reasoning on why
     the series-level count is one variant's, not all six's.
+
+    `symbol` and `real_symbol` are deliberately separate (B2, task-final-wave-
+    findings-r2.md): `symbol` is main()'s `symbol_label` (M3) — `BTCUSDT_seg2`-
+    shaped under `--segment all` — and is what the JSON entry's own `symbol`
+    field must carry, so two segments' entries never collide. `real_symbol` is
+    the bare, unsegmented symbol tier lookup must key on instead: the coverage
+    CSV has no row for a synthetic `_segN` label, and looking tier up by
+    `symbol` there silently returned None for every segment past the first.
+    portfolio.py's own tier lookup (`_load_portfolio_series`) already keys on
+    the real symbol — `series[].tier` is one JSON field two producers must
+    agree on, and this makes them.
     """
     variant_entries = [report_json.build_variant_entry(vname, stats, data_source)
                         for vname, stats in all_stats]
     return report_json.build_series_entry(
         symbol=symbol, interval=interval, data_source=data_source,
         candles=seg_candles, variants=variant_entries,
-        tier=report_json.lookup_tier(symbol, interval),
+        tier=report_json.lookup_tier(real_symbol, interval),
         repair_report=repair_report, segments=segments, segments_to_run=segments_to_run,
         skipped_unusable_stop_v1_sl=skipped_by_variant.get('V1-SL'),
     )
@@ -1335,13 +1357,22 @@ def main():
             # CSV/chart filenames above (symbol_label is byte-identical to
             # `symbol` for the common single-segment case, so this is a no-op
             # for every published report); the JSON path just hadn't inherited
-            # it. (Tier lookup, inside _build_series_report_entry, then keys
-            # on this same value — a synthetic '..._seg2' label reads as "no
-            # tier on file" rather than a wrong guess, which is correct: tier
-            # is genuinely not known at segment granularity.)
+            # it.
+            #
+            # B2 (task-final-wave-findings-r2.md): tier lookup, inside
+            # _build_series_report_entry, must NOT key on this same
+            # `symbol_label` value — a synthetic '..._seg2' label has no row
+            # in the coverage CSV and silently reads as "no tier on file",
+            # which is wrong, not "correct because tier is unknown at segment
+            # granularity" as this comment used to claim: tier is a property
+            # of the underlying symbol, known regardless of how many segments
+            # it happens to be split into. portfolio.py's own tier lookup
+            # keys on the real symbol; passing `symbol` below (the real one,
+            # not `symbol_label`) as _build_series_report_entry's `real_symbol`
+            # makes both producers of series[].tier agree.
             if args.json_out:
                 series_reports.append(_build_series_report_entry(
-                    symbol_label, interval, args.data_source, seg_candles, all_stats,
+                    symbol_label, symbol, interval, args.data_source, seg_candles, all_stats,
                     repair_report, segments, segments_to_run, skipped_by_variant,
                 ))
 

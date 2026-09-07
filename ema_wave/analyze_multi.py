@@ -46,6 +46,11 @@ from analyze import (
     # the comment at the call site below) — the block still prints
     # unconditionally either way, clean or not.
     _data_quality_block,
+    # B3 (task-final-wave-findings-r2.md): out-of-segment signal counting, so the
+    # printed `signals` count can say how many of them are outside the segment
+    # actually run — same helper, same reason analyze.py's own main() uses it
+    # (see the call site below).
+    _segment_signal_counts,
     calc_position_size, _is_breakeven,
     run_single_position, run_multi_position, run_variant,
     # compute_stats is also analyze.py's, not a local copy: the old local version
@@ -185,8 +190,20 @@ def main():
         buy_count = sum(1 for s in signals if s['signal'] == 'BUY')
         sell_count = sum(1 for s in signals if s['signal'] == 'SELL')
 
+        # B3 (task-final-wave-findings-r2.md): `candles` here is already
+        # _load_guarded_proxy_series's segment-sliced result, but `signals` (like
+        # `buy_count`/`sell_count` above and the signal-type breakdown below,
+        # deliberately whole-series — a signal-TYPE histogram is not a candle-
+        # continuity concern) is not. Printing the bare `len(signals)` next to a
+        # candle count that now describes only the segment understated what
+        # "candles" covers relative to "signals" the same way
+        # task-guards-findings-r1.md I4 flagged for analyze.py; annotated the
+        # same way analyze.py's own main() is.
+        _in_segment, out_of_segment = _segment_signal_counts(signals, candle_time_idx)
+
         print(f'{"="*90}')
-        print(f'  {symbol} {interval} — {len(signals)} signals ({buy_count} BUY / {sell_count} SELL), '
+        print(f'  {symbol} {interval} — {len(signals)} signals ({out_of_segment} out-of-segment, dropped) '
+              f'({buy_count} BUY / {sell_count} SELL), '
               f'{len(candles)} candles ({candles[0]["time"].strftime("%Y-%m-%d")} to {candles[-1]["time"].strftime("%Y-%m-%d")})')
         print(f'{"="*90}')
 

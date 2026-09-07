@@ -104,6 +104,134 @@ def test_i4_signal_in_a_gap_not_present_in_candles_does_not_close_the_position()
     assert trade['exit_time'] == 3
 
 
+def test_b1_signal_in_a_gap_then_a_real_signal_still_closes_the_position_there():
+    """
+    B1 (task-final-wave-findings-r2.md): the I4 fix above only covers the case
+    where a missing-bar signal is the LAST signal after the entry — it never
+    exercises what happens when a REAL, present-bar signal follows a missing-
+    bar one. That gap in coverage hid the actual defect I4 shipped: `next_sig_time
+    = signals[sig_idx + 1]['time']` is computed ONCE per position and never
+    advanced, so once it latches onto a missing-bar signal's timestamp (t=2
+    here), it stays stuck on that timestamp for the rest of the position's
+    life — the REAL signal at t=4 right after it was never even considered,
+    because the code was only ever comparing against sig_idx+1's time, not
+    searching forward for the next signal that actually has a bar. Fixed by
+    looking `signal_at` up fresh every bar, exactly like run_multi_position and
+    portfolio.py already do, instead of a fixed one-ahead lookahead.
+
+    All three engines must agree the BUY exits at t=4, 'Closed by opposite
+    signal' (run_multi_position and portfolio.run_portfolio already get this
+    right — run_single_position is the one catching up). The SELL opened by the
+    t=4 signal stops out later, at t=5 — deliberately AFTER the BUY's t=4 exit,
+    so a broken BUY would still be "open" while the SELL is also open, and its
+    later stop-out (exit_time=5) would sort BEFORE the broken BUY's still-later
+    EOD exit, giving a non-monotonic `trades` list.
+
+    Mutation-verified (confirmed live by temporarily reverting to I4's original
+    `next_sig_time`/`==` mechanism): the BUY closes at t=6 (the series' true
+    last bar) with status 'Open (EOD)' instead of t=4 'Closed by opposite
+    signal' — both assertions below fail — and `trades` comes back as
+    `[exit_time=6, exit_time=5]`, failing both the overlap and the
+    non-decreasing-exit_time assertions too. run_multi_position/run_portfolio
+    are unaffected by this mutation (they never used next_sig_time).
+    """
+    signals = [
+        signal(0, 'BUY', close=100, sl=90),
+        signal(2, 'SELL', close=105, sl=120),  # t=2's own bar is MISSING (as in the I4 test above)
+        signal(4, 'SELL', close=108, sl=125),  # t=4's own bar EXISTS — must close the BUY here
+    ]
+    candles = [
+        bar(0, o=100, h=101, l=99, c=100),    # BUY's entry bar
+        bar(1, o=100, h=102, l=98, c=101),    # quiet
+        # bars at t=2 and t=3 both absent (as if discarded by G2)
+        bar(4, o=103, h=106, l=102, c=108),   # the real next-signal bar — BUY must close HERE
+        bar(5, o=110, h=130, l=108, c=115),   # pierces the SELL's stop (125) — SELL stops out here
+        bar(6, o=112, h=115, l=110, c=113),   # true last bar — where a broken BUY would wrongly EOD
+    ]
+    candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
+
+    trades, skipped = run_single_position(signals, candles, candle_time_idx, use_sl=True, be_at_r=None,
+                                           listing=NO_COST_LISTING, interval='4h')
+
+    assert skipped == 0
+    assert len(trades) == 2  # the t=2 SELL never opens: its own bar isn't in candle_time_idx
+
+    buy_trade, sell_trade = trades  # append order == entry order == sig_idx order
+    assert buy_trade['side'] == 'BUY'
+    assert buy_trade['exit_time'] == 4
+    assert buy_trade['status'] == 'Closed by opposite signal'
+    assert buy_trade['close_price'] == 108
+
+    assert sell_trade['side'] == 'SELL'
+    assert sell_trade['time'] == 4
+    assert sell_trade['exit_time'] == 5
+    assert sell_trade['status'] == 'Stopped out'
+
+    # The single-position invariant B1 is about: never two positions open at
+    # once (the BUY's exit must not be AFTER the SELL's own entry) ...
+    assert buy_trade['exit_time'] <= sell_trade['time']
+    # ... and trades come back in non-decreasing exit_time — three separate
+    # consumers (_equity_curve_xy, write_equity_csv, compute_stats' drawdown
+    # walk) document their own correctness as resting on this.
+    exit_times = [t['exit_time'] for t in trades]
+    assert exit_times == sorted(exit_times)
+
+
+def test_b1_all_three_engines_agree_on_the_gap_then_real_signal_fixture():
+    """
+    B1 (task-final-wave-findings-r2.md): same fixture as the test directly
+    above, run through all three engines side by side — the whole point of B1
+    is that these three must not disagree, and before this fix
+    run_single_position was the one holdout (see the test above for why).
+    """
+    from portfolio import SeriesInput, run_portfolio
+    from analyze import run_multi_position, VARIANTS
+    from registry import Listing
+
+    signals = [
+        signal(0, 'BUY', close=100, sl=90),
+        signal(2, 'SELL', close=105, sl=120),
+        signal(4, 'SELL', close=108, sl=125),
+    ]
+    candles = [
+        bar(0, o=100, h=101, l=99, c=100),
+        bar(1, o=100, h=102, l=98, c=101),
+        bar(4, o=103, h=106, l=102, c=108),
+        bar(5, o=110, h=130, l=108, c=115),
+        bar(6, o=112, h=115, l=110, c=113),
+    ]
+    candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
+
+    single_trades, _ = run_single_position(signals, candles, candle_time_idx, use_sl=True, be_at_r=None,
+                                            listing=NO_COST_LISTING, interval='4h')
+    multi_trades, _ = run_multi_position(signals, candles, candle_time_idx, use_sl=True, be_at_r=None,
+                                          listing=NO_COST_LISTING, interval='4h')
+
+    # run_portfolio (unlike the two single-series engines above) rejects a
+    # proxy-shaped listing outright (ProxySeriesNotAllowed, EXECUTION_MODEL.md
+    # §5) — NO_COST_LISTING has costs_modelled=False and cluster_id=None,
+    # exactly what that guard exists to catch, so it needs its own
+    # portfolio-eligible listing here: still fee/funding-free (fee_bps=0.0,
+    # funding_apr=0.0), just costs_modelled=True with a real cluster_id.
+    portfolio_listing = Listing(
+        underlying='TEST', venue='binance', wire_symbol='TEST', family='crypto',
+        cluster_id='c1', fee_bps=0.0, funding_apr=0.0, funding_sd=0.0,
+        is_primary=True, costs_modelled=True,
+    )
+    portfolio_result = run_portfolio(
+        [SeriesInput('TEST', '4h', portfolio_listing, signals, candles)], VARIANTS['V1-SL'])
+
+    for engine_name, trades in (
+        ('run_single_position', single_trades),
+        ('run_multi_position', multi_trades),
+        ('run_portfolio', portfolio_result['trades']),
+    ):
+        buy = next(t for t in trades if t['side'] == 'BUY')
+        assert buy['exit_time'] == 4, engine_name
+        assert buy['status'] == 'Closed by opposite signal', engine_name
+        assert buy['close_price'] == 108, engine_name
+
+
 def test_unusable_stop_is_skipped_and_counted():
     """A stop on the wrong side of entry rejects the trade instead of resizing it."""
     signals = [signal(0, 'BUY', close=100, sl=110)]  # wrong side for a long
