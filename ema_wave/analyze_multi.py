@@ -11,303 +11,115 @@ Usage:
 Expects files in the same directory:
   - signals_<SYMBOL>_1d.csv  (EMA Wave signals exported from TimescaleDB)
   - allcandles_<SYMBOL>_1d.csv  (full candle data with high/low)
+
+This file used to carry its own copy of the sizing/ordering/breakeven engine, with
+all three of that copy's original defects still live (absolute-epsilon sizing, a
+gap filling at the stop instead of the actual open, and an opposite-signal close
+with no stop check at all — task 2.3 review finding I1). It now imports the single
+shared implementation from analyze.py / execution.py instead of maintaining a
+second, divergent copy of EXECUTION_MODEL.md §1's ordering rule. See the comment
+on the compute_stats import below for why that one is imported too, not kept as
+this file's own (materially different) implementation.
 """
 
-import csv
-import os
 import sys
-from copy import deepcopy
-from datetime import datetime
 from pathlib import Path
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# CONFIGURATION
-# ═══════════════════════════════════════════════════════════════════════════════
+sys.path.insert(0, str(Path(__file__).parent))
 
-INITIAL_DEPOSIT = 100_000.0
-RISK_PCT = 0.01
-FALLBACK_SL_PCT = 0.10
-
-VARIANTS = {
-    'V1-SL':     {'multi': False, 'use_sl': True,  'be_at_r': None, 'label': 'Base: ATR SL + opposite signal'},
-    'V2-NoSL':   {'multi': False, 'use_sl': False, 'be_at_r': None, 'label': 'No SL, opposite signal only'},
-    'V3-BE1R':   {'multi': False, 'use_sl': True,  'be_at_r': 1.0,  'label': 'SL + breakeven at 1R'},
-    'V4-BE2R':   {'multi': False, 'use_sl': True,  'be_at_r': 2.0,  'label': 'SL + breakeven at 2R'},
-    'V5-Multi':  {'multi': True,  'use_sl': True,  'be_at_r': None, 'label': 'Multi-pos: SL + opposite close'},
-    'V6-MBE1R':  {'multi': True,  'use_sl': True,  'be_at_r': 1.0,  'label': 'Multi-pos: SL + BE at 1R'},
-}
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# DATA LOADING
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def parse_float(val):
-    if val is None or val.strip() == '':
-        return None
-    return float(val)
-
-def parse_time(val):
-    val = val.strip()
-    for fmt in ('%Y-%m-%d %H:%M:%S+00', '%Y-%m-%d %H:%M:%S+00:00', '%Y-%m-%d %H:%M:%S'):
-        try:
-            return datetime.strptime(val, fmt)
-        except ValueError:
-            continue
-    if '+' in val:
-        val = val.rsplit('+', 1)[0]
-    return datetime.strptime(val, '%Y-%m-%d %H:%M:%S')
-
-def load_signals(filepath):
-    signals = []
-    with open(filepath) as f:
-        for row in csv.DictReader(f):
-            signals.append({
-                'time': parse_time(row['open_time']),
-                'signal': row['signal'],
-                'signal_type': row['signal_type'],
-                'close': float(row['close']),
-                'sl_price': parse_float(row.get('sl_price', '')),
-                'sl_strategy': row.get('sl_strategy', ''),
-                'sl_pct': parse_float(row.get('sl_pct', '')),
-            })
-    return signals
-
-def load_candles(filepath):
-    candles = []
-    with open(filepath) as f:
-        for row in csv.DictReader(f):
-            candles.append({
-                'time': parse_time(row['open_time']),
-                'high': float(row['high']),
-                'low': float(row['low']),
-                'close': float(row['close']),
-            })
-    return candles
+from analyze import (
+    INITIAL_DEPOSIT, RISK_PCT, FALLBACK_SL_PCT, VARIANTS,
+    parse_float, parse_time, load_signals,
+    # load_candles is unused directly in this file's own main() below (which
+    # calls _load_and_guard_candles instead, task 6.G) but stays imported here
+    # because analyze_adx_compare.py does `from analyze_multi import
+    # (..., load_candles, ...)`, relying on this file re-exporting it. Removing
+    # it would be exactly the kind of signature/import drift task 6.4's
+    # re-review checked analyze_adx_compare.py for.
+    load_candles,
+    # G3 then G1 (EXECUTION_MODEL.md §4) on the shared load_candles, so this
+    # file gets the same guard behaviour as analyze.py's main() without
+    # reimplementing repair_ohlc/check_positive_prices itself.
+    _load_and_guard_candles,
+    # The same printed block analyze.py uses (task-guards-findings-r1.md I3):
+    # called with segments=None here, since G2 is not wired into this file (see
+    # the comment at the call site below) — the block still prints
+    # unconditionally either way, clean or not.
+    _data_quality_block,
+    # B3 (task-final-wave-findings-r2.md): out-of-segment signal counting, so the
+    # printed `signals` count can say how many of them are outside the segment
+    # actually run — same helper, same reason analyze.py's own main() uses it
+    # (see the call site below).
+    _segment_signal_counts,
+    calc_position_size, _is_breakeven,
+    run_single_position, run_multi_position, run_variant,
+    # compute_stats is also analyze.py's, not a local copy: the old local version
+    # was written for this file's own (now-deleted) engine's trade-dict shape
+    # (`exit_reason`, `entry_price`, ...) and would KeyError on the shape the
+    # shared engine above actually returns (`status`, `entry`, ...). It was not a
+    # deliberately-different metrics view — task-2-3-report.md's "Fix round 1"
+    # section has the full comparison and flags this for the reviewer's ruling.
+    compute_stats,
+)
+from execution import resolve_bar_exit, is_usable_stop  # noqa: F401 — re-exported per finding I1
+import dataguards
+import registry
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# POSITION SIZING
+# G2 wiring (task-final-wave I5)
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def calc_position_size(equity, entry_price, sl_price):
-    risk_amount = equity * RISK_PCT
-    if sl_price is not None:
-        sl_distance = abs(entry_price - sl_price)
-    else:
-        sl_distance = entry_price * FALLBACK_SL_PCT
-    if sl_distance < 0.01:
-        sl_distance = entry_price * FALLBACK_SL_PCT
-    return risk_amount / sl_distance
+def _load_guarded_proxy_series(symbol, interval, base_dir, allow_nonpositive):
+    """
+    Load + guard (G1/G2/G3) ONE proxy symbol's series for this file's main()
+    (task-final-wave I5) — extracted so the G2 wiring below is directly
+    testable without invoking main() itself (forbidden — task-5-6-brief.md's
+    hard constraint — the same reason analyze.py's _data_quality_block/
+    _segment_label/_build_series_report_entry were extracted out of ITS
+    main()).
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# SINGLE-POSITION ENGINE
-# ═══════════════════════════════════════════════════════════════════════════════
+    G2 (series-gap segmentation) was NOT wired into this file before this
+    fix — the stale comment this replaces claimed "the gap evidence
+    (task-guards-brief.md) is specific to the venue 4h series analyze.py
+    handles, not this file's Yahoo/Tier-B 1d instruments." That was false:
+    dataguards.resolve_max_gap_intervals's widened proxy+1d default (5
+    intervals / 120h, covering a Good-Friday-class closure) exists
+    PRECISELY for the calendar-gapped daily data this file reads
+    (allcandles_{symbol}_1d.csv) — the real proxy files, read only here,
+    not by analyze.py --data-source proxy (which resolves a DIFFERENT,
+    unreached candles_{sym}_1d.csv path — see I5's own finding). So a
+    Critical-severity guard fix shipped a branch nothing reached, and every
+    proxy daily series was silently computed straight across its own gap.
+    Always runs the longest contiguous segment (this file has no --segment
+    flag of its own, unlike analyze.py/portfolio.py — matches
+    analyze.py's own 'longest' default).
 
-def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r):
-    equity = INITIAL_DEPOSIT
-    trades = []
+    Returns (seg_candles, candle_time_idx, data_quality_text) — the guarded,
+    segment-sliced candles and their time index, ready for run_variant, plus
+    _data_quality_block's printed text (bars/repairs/segments/discarded) for
+    the WHOLE (unsliced) series, for the caller to print unconditionally —
+    "a clean series still prints the block — silence is not evidence of
+    cleanliness" (task-guards-findings-r1.md I3), same as analyze.py's own
+    main().
+    """
+    candle_path = base_dir / f'allcandles_{symbol}_{interval}.csv'
+    candles, repair_report, offending = _load_and_guard_candles(
+        candle_path, symbol, interval, allow_nonpositive)
 
-    for sig_idx, sig in enumerate(signals):
-        entry_price = sig['close']
-        side = sig['signal']
-        sl_price = sig['sl_price'] if use_sl else None
-        original_sl = sl_price
+    resolved_max_gap = dataguards.resolve_max_gap_intervals(None, 'proxy', interval)
+    segments = dataguards.segment_series(
+        candles, interval, max_gap_intervals=resolved_max_gap, data_source='proxy')
+    longest = dataguards.longest_segment(segments)
 
-        start_idx = candle_time_idx.get(sig['time'])
-        if start_idx is None:
-            continue
+    data_quality_text = _data_quality_block(
+        symbol, interval, candles, repair_report, offending,
+        segments=segments, segments_to_run=[longest],
+        max_gap_intervals=resolved_max_gap, data_source='proxy')
 
-        next_sig_time = signals[sig_idx + 1]['time'] if sig_idx + 1 < len(signals) else None
-        pos_size = calc_position_size(equity, entry_price, sl_price)
-        exit_price = None
-        exit_time = None
-        exit_reason = 'open'
-        be_moved = False
+    seg_candles = candles[longest.start_idx:longest.end_idx + 1]
+    candle_time_idx = {c['time']: i for i, c in enumerate(seg_candles)}
+    return seg_candles, candle_time_idx, data_quality_text
 
-        for ci in range(start_idx + 1, len(candles)):
-            c = candles[ci]
-
-            # Check SL hit
-            if sl_price is not None:
-                if side == 'BUY' and c['low'] <= sl_price:
-                    exit_price = sl_price
-                    exit_time = c['time']
-                    exit_reason = 'breakeven_stop' if be_moved else 'stopped_out'
-                    break
-                elif side == 'SELL' and c['high'] >= sl_price:
-                    exit_price = sl_price
-                    exit_time = c['time']
-                    exit_reason = 'breakeven_stop' if be_moved else 'stopped_out'
-                    break
-
-            # Check breakeven
-            if be_at_r is not None and sl_price is not None and original_sl is not None and not be_moved:
-                r_dist = abs(entry_price - original_sl)
-                if side == 'BUY' and c['high'] >= entry_price + be_at_r * r_dist:
-                    sl_price = entry_price
-                    be_moved = True
-                elif side == 'SELL' and c['low'] <= entry_price - be_at_r * r_dist:
-                    sl_price = entry_price
-                    be_moved = True
-
-            # Check opposite/same signal
-            if next_sig_time and c['time'] >= next_sig_time:
-                exit_price = c['close']
-                exit_time = c['time']
-                exit_reason = 'opposite_signal'
-                break
-
-        if exit_price is None:
-            exit_price = candles[-1]['close']
-            exit_time = candles[-1]['time']
-            exit_reason = 'end_of_data'
-
-        if side == 'BUY':
-            pnl = (exit_price - entry_price) * pos_size
-        else:
-            pnl = (entry_price - exit_price) * pos_size
-
-        equity += pnl
-        trades.append({
-            'entry_time': sig['time'],
-            'exit_time': exit_time,
-            'side': side,
-            'entry_price': entry_price,
-            'exit_price': exit_price,
-            'sl_price': original_sl,
-            'pos_size': pos_size,
-            'pnl': pnl,
-            'equity': equity,
-            'exit_reason': exit_reason,
-            'signal_type': sig['signal_type'],
-        })
-
-    return trades
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# MULTI-POSITION ENGINE
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r):
-    equity = INITIAL_DEPOSIT
-    trades = []
-    open_positions = []
-
-    for sig_idx, sig in enumerate(signals):
-        entry_price = sig['close']
-        side = sig['signal']
-        start_idx = candle_time_idx.get(sig['time'])
-        if start_idx is None:
-            continue
-
-        # Close opposite positions
-        still_open = []
-        for pos in open_positions:
-            if pos['side'] != side:
-                pnl = ((entry_price - pos['entry_price']) * pos['pos_size']
-                       if pos['side'] == 'BUY'
-                       else (pos['entry_price'] - entry_price) * pos['pos_size'])
-                equity += pnl
-                trades.append({
-                    'entry_time': pos['entry_time'],
-                    'exit_time': sig['time'],
-                    'side': pos['side'],
-                    'entry_price': pos['entry_price'],
-                    'exit_price': entry_price,
-                    'sl_price': pos.get('original_sl'),
-                    'pos_size': pos['pos_size'],
-                    'pnl': pnl,
-                    'equity': equity,
-                    'exit_reason': 'opposite_signal',
-                    'signal_type': pos['signal_type'],
-                })
-            else:
-                still_open.append(pos)
-        open_positions = still_open
-
-        sl_price = sig['sl_price'] if use_sl else None
-        pos_size = calc_position_size(equity, entry_price, sl_price)
-
-        open_positions.append({
-            'entry_time': sig['time'],
-            'side': side,
-            'entry_price': entry_price,
-            'sl_price': sl_price,
-            'original_sl': sl_price,
-            'pos_size': pos_size,
-            'signal_type': sig['signal_type'],
-            'be_moved': False,
-        })
-
-    # Close remaining at end
-    if open_positions and candles:
-        last_close = candles[-1]['close']
-        for pos in open_positions:
-            pnl = ((last_close - pos['entry_price']) * pos['pos_size']
-                   if pos['side'] == 'BUY'
-                   else (pos['entry_price'] - last_close) * pos['pos_size'])
-            equity += pnl
-            trades.append({
-                'entry_time': pos['entry_time'],
-                'exit_time': candles[-1]['time'],
-                'side': pos['side'],
-                'entry_price': pos['entry_price'],
-                'exit_price': last_close,
-                'sl_price': pos.get('original_sl'),
-                'pos_size': pos['pos_size'],
-                'pnl': pnl,
-                'equity': equity,
-                'exit_reason': 'end_of_data',
-                'signal_type': pos['signal_type'],
-            })
-
-    return trades
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# VARIANT RUNNER & STATS
-# ═══════════════════════════════════════════════════════════════════════════════
-
-def run_variant(vname, signals, candles, candle_time_idx):
-    v = VARIANTS[vname]
-    if v['multi']:
-        return run_multi_position(signals, candles, candle_time_idx, v['use_sl'], v['be_at_r'])
-    else:
-        return run_single_position(signals, candles, candle_time_idx, v['use_sl'], v['be_at_r'])
-
-def compute_stats(trades):
-    if not trades:
-        return None
-    wins = [t for t in trades if t['pnl'] > 0]
-    losses = [t for t in trades if t['pnl'] <= 0]
-    gross_profit = sum(t['pnl'] for t in wins) if wins else 0
-    gross_loss = abs(sum(t['pnl'] for t in losses)) if losses else 0.01
-
-    equity_curve = [INITIAL_DEPOSIT] + [t['equity'] for t in trades]
-    peak = equity_curve[0]
-    max_dd = 0
-    max_dd_pct = 0
-    for eq in equity_curve:
-        peak = max(peak, eq)
-        dd = peak - eq
-        if dd > max_dd:
-            max_dd = dd
-            max_dd_pct = dd / peak * 100
-
-    final_eq = trades[-1]['equity']
-    return {
-        'total': len(trades),
-        'wins': len(wins),
-        'losses': len(losses),
-        'win_rate': len(wins) / len(trades) * 100 if trades else 0,
-        'final_equity': final_eq,
-        'return_pct': (final_eq - INITIAL_DEPOSIT) / INITIAL_DEPOSIT * 100,
-        'profit_factor': gross_profit / gross_loss if gross_loss > 0 else float('inf'),
-        'max_dd': max_dd,
-        'max_dd_pct': max_dd_pct,
-        'avg_pnl': sum(t['pnl'] for t in trades) / len(trades),
-        'stopped': sum(1 for t in trades if t['exit_reason'] == 'stopped_out'),
-        'be_stops': sum(1 for t in trades if t['exit_reason'] == 'breakeven_stop'),
-        'opposite': sum(1 for t in trades if t['exit_reason'] == 'opposite_signal'),
-    }
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # MAIN
@@ -318,6 +130,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--symbols', nargs='*',
                         default=['SP500', 'GOLD', 'EUR', 'NVDA', 'AAPL', 'TSLA', 'CL', 'XYZ100'])
+    parser.add_argument('--allow-nonpositive', action='store_true', dest='allow_nonpositive',
+                        help="G1 (EXECUTION_MODEL.md §4): proceed past a non-positive open/high/low/"
+                             "close bar instead of raising dataguards.NonPositivePrice. Off by "
+                             "default. CL's default-symbols run includes its April 2020 WTI "
+                             "settlement (close -37.63), so this flag is what lets --symbols CL "
+                             "(and the default list, which contains it) run at all.")
     args = parser.parse_args()
 
     base_dir = Path(__file__).parent
@@ -345,18 +163,47 @@ def main():
             continue
 
         signals = load_signals(sig_path)
-        candles = load_candles(candle_path)
-        candle_time_idx = {c['time']: i for i, c in enumerate(candles)}
+        # G3 then G1, then G2 (EXECUTION_MODEL.md §4) — same guard behaviour
+        # as analyze.py's main(), via the shared helpers (see the import
+        # comment above and _load_guarded_proxy_series's own docstring for
+        # why G2 IS wired in here now, task-final-wave I5 — the stale claim
+        # this replaced ("the gap evidence is specific to the venue 4h series
+        # analyze.py handles") was false: proxy+1d is EXACTLY the
+        # calendar-gapped daily data resolve_max_gap_intervals's widened
+        # tolerance exists for. Printed unconditionally, clean or not
+        # (task-guards-findings-r1.md I3's invariant) — the block now also
+        # reports the resolved gap tolerance and any discarded segment.
+        candles, candle_time_idx, data_quality_text = _load_guarded_proxy_series(
+            symbol, interval, base_dir, args.allow_nonpositive)
+        print()
+        print(data_quality_text)
 
         if not signals:
             print(f'  Skipping {symbol}: no signals')
             continue
 
+        # These 8 instruments are all Yahoo/Tier B (data_source='proxy') —
+        # EXECUTION_MODEL.md §2 "Proxy series carry no costs": costs_modelled is
+        # always False here, so every P&L figure below is gross, never after-cost.
+        listing = registry.lookup(symbol, 'proxy')
+
         buy_count = sum(1 for s in signals if s['signal'] == 'BUY')
         sell_count = sum(1 for s in signals if s['signal'] == 'SELL')
 
+        # B3 (task-final-wave-findings-r2.md): `candles` here is already
+        # _load_guarded_proxy_series's segment-sliced result, but `signals` (like
+        # `buy_count`/`sell_count` above and the signal-type breakdown below,
+        # deliberately whole-series — a signal-TYPE histogram is not a candle-
+        # continuity concern) is not. Printing the bare `len(signals)` next to a
+        # candle count that now describes only the segment understated what
+        # "candles" covers relative to "signals" the same way
+        # task-guards-findings-r1.md I4 flagged for analyze.py; annotated the
+        # same way analyze.py's own main() is.
+        _in_segment, out_of_segment = _segment_signal_counts(signals, candle_time_idx)
+
         print(f'{"="*90}')
-        print(f'  {symbol} {interval} — {len(signals)} signals ({buy_count} BUY / {sell_count} SELL), '
+        print(f'  {symbol} {interval} — {len(signals)} signals ({out_of_segment} out-of-segment, dropped) '
+              f'({buy_count} BUY / {sell_count} SELL), '
               f'{len(candles)} candles ({candles[0]["time"].strftime("%Y-%m-%d")} to {candles[-1]["time"].strftime("%Y-%m-%d")})')
         print(f'{"="*90}')
 
@@ -373,10 +220,12 @@ def main():
         print(f'  {"-"*80}')
 
         symbol_results = {}
+        skipped_by_variant = {}
         for vname in VARIANTS:
-            trades = run_variant(vname, signals, candles, candle_time_idx)
-            stats = compute_stats(trades)
+            trades, skipped_unusable_stop = run_variant(vname, interval, signals, candles, candle_time_idx, listing)
+            stats = compute_stats(trades, f'{symbol} {vname} ({VARIANTS[vname]["label"]})', listing.costs_modelled)
             symbol_results[vname] = stats
+            skipped_by_variant[vname] = skipped_unusable_stop
 
             if stats:
                 print(f'  {vname:<14} {stats["total"]:>7} {stats["win_rate"]:>6.1f}% '
@@ -385,6 +234,14 @@ def main():
                       f'{stats["stopped"]:>7} {stats["be_stops"]:>4}')
 
         summary[symbol] = symbol_results
+
+        # Trades rejected for an unusable stop (EXECUTION_MODEL.md §1) — never
+        # silently resized, so the cost of rejecting them must be visible here.
+        for vname in VARIANTS:
+            print(f'    {vname}: skipped (unusable stop): {skipped_by_variant[vname]}')
+        if not listing.costs_modelled:
+            print(f'    NOTE: {symbol} is data_source=proxy (Tier B) — no fees or funding are '
+                  f'modelled; the P&L above is gross, NOT after-cost.')
         print()
 
     # Cross-instrument comparison for V3-BE1R (best balanced variant)

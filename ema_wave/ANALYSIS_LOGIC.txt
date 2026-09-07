@@ -43,10 +43,10 @@ Position Sizing:
 Single-Position Engine:
   1. Signal fires → open position at signal candle close
   2. Each subsequent candle:
-     a. If next signal arrives → close at new signal candle close
-     b. If SL hit → close at SL price
+     a. If SL hit → close at SL price
+     b. If next signal arrives → close at new signal candle close
      c. If BE threshold reached → move SL to entry price
-  3. End of data → close at last candle close
+  3. Open (EOD) → close at last candle close
 
 Multi-Position Engine:
   1. Same-direction signals → open additional position (stack)
