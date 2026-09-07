@@ -1,20 +1,116 @@
 """
-Tests for registry.lookup — the CSV-backed Phase 4 adapter. Binding spec:
-EXECUTION_MODEL.md §3, task-4-brief.md §1.
+Tests for registry.lookup — the CSV- and Postgres-backed Phase 4 adapter. Binding
+spec: EXECUTION_MODEL.md §3, task-4-brief.md §1.
 
 The positive-path resolution tests use the REAL seed CSV
 (docs/data/universe-2026-09-02.csv, resolved at its default sibling-repo path) —
 task-4-brief.md is explicit that "this mapping is verified exact and total against
 the Phase 5 coverage report", so exercising the actual seed data (rather than a
 synthetic stand-in) is the point of these tests.
+
+The store-equivalence tests below exercise the REAL seeded Postgres registry too
+(REGISTRY_DSN, read-only SELECTs only — see registry_store.PostgresStore) whenever
+it's set in the environment; they skip gracefully when it isn't, the same way
+devops/scripts/tests/conftest.py skips without REGISTRY_ADMIN_DSN. The one
+exception, test_postgres_store_refuses_when_registry_is_empty, never dials a real
+database at all — see EMPTY_DB_DSN below for why.
 """
 
+import csv
+import os
 import re
+import unittest.mock as mock
 from pathlib import Path
 
 import pytest
 
+import registry
+import registry_store
 from registry import UnknownListing, lookup
+
+# Captured at import time, before any test starts mutating os.environ['REGISTRY_DSN']
+# (see _lookup_via) — this is the DSN an operator exported in their own shell before
+# running pytest (task-4-brief.md's export recipe), pointing at the real, Task-3-seeded
+# trading_data database. None if they didn't; tests that need it skip via _lookup_via
+# rather than failing outright.
+POSTGRES_TEST_DSN = os.environ.get('REGISTRY_DSN')
+
+# Never actually dialed. test_postgres_store_refuses_when_registry_is_empty needs a
+# PostgresStore whose query genuinely returns zero rows -- an empty-but-schema-correct
+# database -- without running any CREATE/DROP DATABASE or migration DDL (this task is
+# read-only against Postgres; devops/scripts/tests/conftest.py's scratch_db fixture,
+# which does exactly that DDL, is deliberately not reused here). _lookup_via recognises
+# this sentinel and fakes the psycopg2 connection instead, so PostgresStore.rows()'s
+# real query-building and row-mapping code still runs -- only the network call is faked.
+EMPTY_DB_DSN = 'postgresql://unused-empty-registry-sentinel/db'
+
+
+def _empty_connection():
+    """A stand-in psycopg2 connection whose cursor always fetches zero rows."""
+    cursor = mock.MagicMock()
+    cursor.__enter__.return_value = cursor
+    cursor.fetchall.return_value = []
+    conn = mock.MagicMock()
+    conn.cursor.return_value = cursor
+    return conn
+
+
+def _lookup_via(store, symbol, data_source, dsn=None):
+    """
+    Runs lookup() with a specific backing store selected via the same
+    REGISTRY_DSN / TRADING_REGISTRY_CSV switch an operator would use, restoring
+    the prior environment afterward. registry._store() reads those variables
+    fresh on every call (no caching), so temporarily setting them is enough to
+    force either store without touching lookup()'s signature -- and restoring
+    them afterward is what lets the equivalence test compare both stores for
+    the SAME symbol within one test function.
+
+    store='postgres' with no explicit dsn uses POSTGRES_TEST_DSN; if that was
+    never set, the lookup is skipped (not failed) -- see the module docstring.
+    dsn=EMPTY_DB_DSN is the one case that never touches a real database at all.
+    """
+    prior = {key: os.environ.get(key) for key in ('REGISTRY_DSN', 'TRADING_REGISTRY_CSV')}
+    try:
+        if store == 'csv':
+            os.environ.pop('REGISTRY_DSN', None)
+            return registry.lookup(symbol, data_source)
+
+        if store == 'postgres':
+            os.environ.pop('TRADING_REGISTRY_CSV', None)
+            resolved_dsn = dsn if dsn is not None else POSTGRES_TEST_DSN
+            if resolved_dsn is None:
+                pytest.skip('REGISTRY_DSN not set -- see task-4-brief.md for the export recipe')
+            os.environ['REGISTRY_DSN'] = resolved_dsn
+
+            if resolved_dsn == EMPTY_DB_DSN:
+                with mock.patch.object(registry_store.psycopg2, 'connect', return_value=_empty_connection()):
+                    return registry.lookup(symbol, data_source)
+            return registry.lookup(symbol, data_source)
+
+        raise ValueError(f'unknown store {store!r}')
+    finally:
+        for key, value in prior.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+@pytest.fixture
+def all_venue_symbols():
+    """
+    Every symbol lookup('venue') should resolve, derived from the seed CSV
+    itself (not hardcoded) so it tracks the file's 94 rows exactly. Binance's
+    wire_symbol needs the USDT suffix added back to recover the outward-facing
+    symbol shape lookup() expects (registry.py strips it before matching);
+    Hyperliquid's wire_symbol already IS that shape.
+    """
+    with open(registry_store.DEFAULT_CSV_PATH, newline='') as f:
+        rows = list(csv.DictReader(f))
+    return [
+        row['wire_symbol'] + 'USDT' if row['venue'].lower() == 'binance' else row['wire_symbol']
+        for row in rows
+    ]
 
 
 def test_usdt_symbol_resolves_to_binance_row():
@@ -140,3 +236,34 @@ def test_lookup_still_resolves_normally_with_exactly_one_match(monkeypatch, tmp_
     listing = lookup('BTCUSDT', 'venue')
     assert listing.venue == 'binance'
     assert listing.fee_bps == 10.0
+
+
+@pytest.mark.parametrize('store', ['csv', 'postgres'])
+def test_both_stores_agree_on_every_venue_symbol(store, all_venue_symbols):
+    """
+    The two backing stores must be indistinguishable through lookup(). Compared over
+    all 94 venue symbols, not one fixture symbol -- a one-symbol comparison is
+    degenerate in exactly the dimension this test means to pin.
+    """
+    for symbol in all_venue_symbols:
+        csv_listing = _lookup_via('csv', symbol, 'venue')
+        pg_listing = _lookup_via('postgres', symbol, 'venue')
+        assert csv_listing == pg_listing, symbol
+
+
+def test_postgres_store_raises_unknown_listing_not_a_default():
+    with pytest.raises(registry.UnknownListing):
+        _lookup_via('postgres', 'NOTAREALSYMBOL', 'venue')
+
+
+def test_postgres_store_refuses_when_registry_is_empty():
+    """An empty registry must raise, never return a plausible default. A backtest run
+    against an empty registry priced at zero fees is the Phase 6 failure exactly."""
+    with pytest.raises(registry.UnknownListing):
+        _lookup_via('postgres', 'BTCUSDT', 'venue', dsn=EMPTY_DB_DSN)
+
+
+def test_store_selection_defaults_to_csv_when_no_dsn_is_set(monkeypatch):
+    """Backwards compatibility: an operator with no REGISTRY_DSN keeps today's behaviour."""
+    monkeypatch.delenv('REGISTRY_DSN', raising=False)
+    assert isinstance(registry._store(), registry_store.CsvStore)

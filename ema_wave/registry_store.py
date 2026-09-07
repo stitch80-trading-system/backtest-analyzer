@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""
+Backing stores for registry.py's lookup() — Phase 4 (task-4-brief.md).
+
+Two concrete stores, CsvStore and PostgresStore, sit behind the Store protocol
+below. registry.py's lookup() is the ONLY caller of Store.rows() — the
+USDT-suffix rule, the multi-match check and the proxy branch all stay there,
+above the store, so both stores feed the same single implementation of each
+rather than carrying their own copy. This project's single most expensive
+recurring defect is the same rule written twice (see execution.py's module
+docstring for the same lesson learned once already); this split is how that
+lesson gets applied here.
+
+rows() returns plain dicts shaped with the keys registry._row_to_listing()
+reads: underlying, venue, wire_symbol, family, cluster, fee_bps_roundtrip,
+funding_apr_pct, funding_sd, is_primary. Zero, one, or more than one row is
+all valid to return — turning "more than one" into UnknownListing is
+lookup()'s job, not the store's.
+"""
+
+import csv
+import os
+from pathlib import Path
+from typing import Protocol
+
+import psycopg2
+import psycopg2.extras
+
+
+class Store(Protocol):
+    def rows(self, venue: str, wire_symbol: str) -> list[dict]:
+        """All rows matching (venue, wire_symbol), shaped as this module's docstring describes."""
+        ...
+
+
+# "This repo" is backtest-analyzer (two levels up from this file: ema_wave/ ->
+# backtest-analyzer/); the registry CSV lives in a sibling repo's docs/ tree.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CSV_PATH = (_REPO_ROOT / '..' / 'docs' / 'data' / 'universe-2026-09-02.csv').resolve()
+
+
+class CsvStore:
+    """
+    The pre-Phase-4 seed CSV — today's fallback, used whenever REGISTRY_DSN
+    isn't set (or TRADING_REGISTRY_CSV forces it regardless). Re-reads and
+    re-parses the file on every call rather than caching: the file is 94 rows
+    (trivially cheap to parse), and not caching means a TRADING_REGISTRY_CSV
+    override — including the monkeypatched paths the test suite uses — is
+    respected immediately.
+    """
+
+    def _csv_path(self) -> Path:
+        """
+        `.resolve()`s a TRADING_REGISTRY_CSV override the same way
+        DEFAULT_CSV_PATH already is (task-4-findings-r1.md M1) — a relative
+        override must still produce a resolved (absolute) path in the
+        FileNotFoundError below, not the relative string as typed.
+        """
+        override = os.environ.get('TRADING_REGISTRY_CSV')
+        return Path(override).resolve() if override else DEFAULT_CSV_PATH
+
+    def _load_rows(self):
+        """Re-reads and re-parses the CSV on every call — see the class docstring."""
+        path = self._csv_path()
+        if not path.exists():
+            raise FileNotFoundError(f'Registry CSV not found: {path}')
+        with open(path, newline='') as f:
+            return list(csv.DictReader(f))
+
+    def rows(self, venue: str, wire_symbol: str) -> list[dict]:
+        return [row for row in self._load_rows()
+                if row['venue'].lower() == venue and row['wire_symbol'] == wire_symbol]
+
+
+class PostgresStore:
+    """
+    The live instrument registry — Task 2's schema, Task 3's seeded data —
+    read through the `active_universe` view. Selected by registry._store()
+    whenever REGISTRY_DSN is set (and TRADING_REGISTRY_CSV isn't).
+
+    Opens and closes a fresh connection on every call, mirroring CsvStore's
+    re-read-per-call semantics: nothing is cached across lookups, so a freshly
+    exported REGISTRY_DSN, or a newly published `active_universe` version,
+    takes effect on the very next lookup rather than whatever was true when
+    this process (or this Store) was created.
+    """
+
+    def __init__(self, dsn: str):
+        self._dsn = dsn
+
+    def rows(self, venue: str, wire_symbol: str) -> list[dict]:
+        """
+        `wire_symbol` here is whatever registry.lookup() decided to match on
+        for THIS store — for PostgresStore that's the untouched original
+        symbol (e.g. 'BTCUSDT'), because `storage_symbol` already carries the
+        full form and needs no suffix strip (task-4-brief.md's "one
+        behavioural difference" section). `venue` is already lower-cased by
+        the caller, matching how it's seeded.
+
+        `active_universe` carries one row per (listing, interval) — up to two
+        rows (4h, 1d) per listing — but lookup() is interval-agnostic. SELECT
+        DISTINCT on the listing-identifying columns collapses that back to the
+        single row per listing lookup() expects; without it every symbol with
+        both intervals seeded would spuriously multi-match and UnknownListing
+        would fire for all of them (task-4-brief.md point 4). Verified against
+        the live seed: every (venue, storage_symbol) pair collapses to exactly
+        one distinct row — funding/fee/cluster never vary by interval.
+
+        Column mapping, active_universe -> the dict keys _row_to_listing
+        reads: `storage_symbol` is used only to match (the WHERE clause below)
+        — it's the DB's API-ready symbol (BTCUSDT for Binance). The output
+        `wire_symbol` comes from `seed_symbol` instead: the short reference
+        ticker (BTC) that is what CsvStore's own wire_symbol column holds.
+        Mapping storage_symbol straight into wire_symbol was tried first and
+        rejected — it disagreed with CsvStore on all 70 Binance rows (BTCUSDT
+        vs BTC); seed_symbol agrees on all 94. `cluster_id` -> `cluster`,
+        `fee_bps` -> `fee_bps_roundtrip`, `funding_apr` -> `funding_apr_pct`,
+        `funding_sd` and `is_primary` pass straight through (is_primary is a
+        real bool here, a string in the CSV — _row_to_listing handles both).
+        """
+        query = """
+            SELECT DISTINCT underlying, venue, seed_symbol, family, cluster_id,
+                             fee_bps, funding_apr, funding_sd, is_primary
+            FROM active_universe
+            WHERE venue = %s AND storage_symbol = %s
+        """
+        conn = psycopg2.connect(self._dsn, cursor_factory=psycopg2.extras.RealDictCursor)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(query, (venue, wire_symbol))
+                db_rows = cur.fetchall()
+        finally:
+            conn.close()
+
+        return [
+            {
+                'underlying': row['underlying'],
+                'venue': row['venue'],
+                'wire_symbol': row['seed_symbol'],
+                'family': row['family'],
+                'cluster': row['cluster_id'],
+                'fee_bps_roundtrip': row['fee_bps'],
+                'funding_apr_pct': row['funding_apr'],
+                'funding_sd': row['funding_sd'],
+                'is_primary': row['is_primary'],
+            }
+            for row in db_rows
+        ]

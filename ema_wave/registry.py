@@ -2,23 +2,24 @@
 """
 Registry adapter — EMA Wave backtest.
 
-Binding spec: EXECUTION_MODEL.md §3. Phase 4 (the real instrument registry service)
-has not been built yet. Ruling already made (task-4-brief.md): read from the seed
-CSV `docs/data/universe-2026-09-02.csv` — a sibling repo of this one — behind this
-adapter, which exposes the Phase 4 `Listing` field names. Phase 4 swaps the backing
-store for a real service and no caller changes. Keep this module free of any
-dependency on analyze.py so task 6.5's portfolio simulator can import it directly.
+Binding spec: EXECUTION_MODEL.md §3. Phase 4 (task-4-brief.md) swapped the backing
+store: lookup() now reads the live instrument registry — Task 2's schema, Task 3's
+seeded Postgres data, via `active_universe` — through registry_store.PostgresStore
+whenever REGISTRY_DSN is set, and falls back to the seed CSV
+`docs/data/universe-2026-09-02.csv` — a sibling repo of this one — through
+registry_store.CsvStore otherwise (today's pre-Phase-4 behaviour, kept for anyone
+running without a database; TRADING_REGISTRY_CSV still forces the CSV path even when
+REGISTRY_DSN is also set). lookup()'s signature and the Listing dataclass are
+unchanged, exactly as promised in the Phase 6 handoff §8 ("Phase 4 swaps the backing
+store behind that interface and no caller changes") — see registry_store.py for the
+two Store implementations and the Store protocol they share. Keep this module free of
+any dependency on analyze.py so task 6.5's portfolio simulator can import it directly.
 """
 
-import csv
 import os
 from dataclasses import dataclass
-from pathlib import Path
 
-# "This repo" is backtest-analyzer (two levels up from this file: ema_wave/ ->
-# backtest-analyzer/); the registry CSV lives in a sibling repo's docs/ tree.
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CSV_PATH = (_REPO_ROOT / '..' / 'docs' / 'data' / 'universe-2026-09-02.csv').resolve()
+import registry_store
 
 
 @dataclass(frozen=True)
@@ -44,33 +45,36 @@ class UnknownListing(Exception):
     """
 
 
-def _csv_path() -> Path:
+def _store() -> registry_store.Store:
     """
-    `.resolve()`s a TRADING_REGISTRY_CSV override the same way DEFAULT_CSV_PATH
-    already is (task-4-findings-r1.md M1) — a relative override must still produce
-    a resolved (absolute) path in the FileNotFoundError below, not the relative
-    string as typed, per brief §1.
-    """
-    override = os.environ.get('TRADING_REGISTRY_CSV')
-    return Path(override).resolve() if override else DEFAULT_CSV_PATH
+    Selects the backing store fresh on every call rather than caching
+    module-side — the same no-caching stance the old CSV-only _load_rows() had
+    — so a freshly exported REGISTRY_DSN (or one a test clears with
+    monkeypatch) takes effect on the very next lookup, never a stale value
+    left over from process start.
 
-
-def _load_rows():
+    TRADING_REGISTRY_CSV continues to force CsvStore even when REGISTRY_DSN is
+    also set — unchanged from the pre-Phase-4 override. REGISTRY_DSN unset
+    also selects CsvStore: a documented fallback (today's behaviour, for
+    anyone running without a database), not a silent default — whichever
+    store ends up selected still raises UnknownListing rather than inventing
+    a value (see lookup() below).
     """
-    Re-reads and re-parses the CSV on every call rather than caching module-side:
-    the file is 94 rows (trivially cheap to parse), and not caching means the
-    TRADING_REGISTRY_CSV override is respected immediately, including across the
-    monkeypatched paths different tests use.
-    """
-    path = _csv_path()
-    if not path.exists():
-        raise FileNotFoundError(f'Registry CSV not found: {path}')
-    with open(path, newline='') as f:
-        return list(csv.DictReader(f))
+    if os.environ.get('TRADING_REGISTRY_CSV'):
+        return registry_store.CsvStore()
+    dsn = os.environ.get('REGISTRY_DSN')
+    if dsn:
+        return registry_store.PostgresStore(dsn)
+    return registry_store.CsvStore()
 
 
 def _row_to_listing(row) -> Listing:
-    """CSV column -> Listing field mapping, per task-4-brief.md §1, exactly."""
+    """
+    Row -> Listing field mapping, per task-4-brief.md §1, exactly. `row` comes
+    from either store's rows() (registry_store.py) — both shaped with the same
+    keys, so this is the one place that reads them regardless of which store
+    produced the row.
+    """
     return Listing(
         underlying=row['underlying'],
         venue=row['venue'].lower(),
@@ -80,7 +84,10 @@ def _row_to_listing(row) -> Listing:
         fee_bps=float(row['fee_bps_roundtrip']),
         funding_apr=float(row['funding_apr_pct']),
         funding_sd=float(row['funding_sd']),
-        is_primary=row['is_primary'].strip().lower() == 'true',
+        # CsvStore hands back the CSV's literal string ('True'/'False');
+        # PostgresStore hands back a real bool. str() normalises both to the
+        # same comparison rather than teaching either store the other's shape.
+        is_primary=str(row['is_primary']).strip().lower() == 'true',
         costs_modelled=True,
     )
 
@@ -97,8 +104,8 @@ def lookup(symbol: str, data_source: str) -> Listing:
       data_source='venue', anything else            -> the Hyperliquid row whose
           wire_symbol equals `symbol` exactly.
       data_source='proxy', any symbol                -> a synthetic Yahoo listing
-          (see below) — never looked up in the CSV, which carries no Yahoo rows at
-          all (Yahoo/Tier B series are proxies, not registry listings).
+          (see below) — never looked up in either store, neither of which carries
+          Yahoo rows (Yahoo/Tier B series are proxies, not registry listings).
 
     Five wire_symbol values (ARB, BTC, ETH, SOL, TRUMP) exist under BOTH venues.
     The rules above still resolve each uniquely because the check is on the
@@ -117,22 +124,38 @@ def lookup(symbol: str, data_source: str) -> Listing:
     it out of task 6.5's cluster caps by construction.
 
     Any other case — an unrecognised data_source, or a venue symbol absent from
-    the registry — raises UnknownListing. Never a default.
+    the registry (whichever store is backing it) — raises UnknownListing. Never a
+    default.
 
     A (venue, wire_symbol) pair matching MORE than one row also raises
     UnknownListing (task-4-findings-r1.md M2), rather than silently returning the
-    first match — today's seed file carries no duplicates, but a regenerated seed
-    or Phase 4's swap could introduce one, and a lookup that picked an arbitrary
-    row would be as wrong as one that picked the wrong venue outright.
+    first match — today's seed data carries no duplicates, but a regenerated seed
+    could introduce one, and a lookup that picked an arbitrary row would be as
+    wrong as one that picked the wrong venue outright. This check lives here,
+    not in either store, so both stores are held to the same rule.
+
+    Phase 4 (task-4-brief.md): the backing store is CsvStore or PostgresStore
+    (registry_store.py), chosen by _store(). CsvStore's wire_symbol column holds
+    the seed file's short reference ticker (BTC); PostgresStore matches on
+    storage_symbol, which already carries the full symbol (BTCUSDT) and needs no
+    suffix strip. The branch below is what picks which value each store gets
+    matched on — the strip itself is still written exactly once, in the
+    if/else just above it.
     """
     if data_source == 'venue':
+        store = _store()
         if symbol.endswith('USDT'):
             venue, wire_symbol = 'binance', symbol[:-4]
         else:
             venue, wire_symbol = 'hyperliquid', symbol
 
-        matches = [row for row in _load_rows()
-                   if row['venue'].lower() == venue and row['wire_symbol'] == wire_symbol]
+        # CsvStore matches its wire_symbol column, which for Binance rows is the
+        # stripped short form computed above. PostgresStore matches storage_symbol,
+        # which for Binance rows already IS the untouched original symbol — see the
+        # docstring's last paragraph and registry_store.PostgresStore.rows().
+        match_key = symbol if isinstance(store, registry_store.PostgresStore) else wire_symbol
+
+        matches = store.rows(venue, match_key)
 
         if len(matches) > 1:
             raise UnknownListing(
