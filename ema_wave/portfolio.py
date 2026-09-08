@@ -914,6 +914,11 @@ def main():
             universe_version=None,
             variant=args.variant, symbols=symbols, interval=args.interval,
             admission_order=args.admission_order,
+            # FIX 1 (final-review wave): which registry store backed this run's
+            # fee/funding lookups — csv path or live universe_version.id, never
+            # the DSN — so a run without REGISTRY_DSN exported is never
+            # silently indistinguishable from a registry-backed one.
+            registry_provenance=registry.store_provenance(),
         )
         with open(args.json_out, 'w') as f:
             json.dump(report, f, indent=2)

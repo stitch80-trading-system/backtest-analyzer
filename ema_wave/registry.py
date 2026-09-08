@@ -68,6 +68,47 @@ def _store() -> registry_store.Store:
     return registry_store.CsvStore()
 
 
+def store_provenance() -> dict:
+    """
+    Which store served this run, and enough to tell two runs apart when they
+    didn't (final-review-wave FIX 1: "nothing in the analyzer's output records
+    which store was used"). Harmless while the registry is seeded from the same
+    CSV it now overlays — but the moment a screener writes a second universe
+    version, or a single fee is edited in Postgres, a sweep run without
+    REGISTRY_DSN exported produces pre-registry numbers with nothing in the
+    output to reveal it. This is the fix: a small dict, meant to sit in
+    report_json's top-level `run` block (see report_json.build_run_block's
+    `registry_provenance` parameter), never buried per-trade.
+
+    Calls _store() itself — the same fresh, uncached, `os.environ`-read-on-
+    every-call selection lookup() uses — rather than accepting a store
+    instance, so a caller reports "whichever store THIS run actually used" and
+    can never independently drift onto a different answer.
+
+    Shape (both keys always present, so a reader never has to branch on
+    `store` to find them — same "None, never guessed" convention
+    universe_version/variant/admission_order already use in report_json.py):
+
+      {'store': 'csv', 'csv_path': '<resolved absolute path>', 'universe_version_id': None}
+      {'store': 'postgres', 'csv_path': None, 'universe_version_id': <int>}
+
+    Never the DSN — it carries a password and must never be written to any
+    file or log.
+    """
+    store = _store()
+    if isinstance(store, registry_store.PostgresStore):
+        return {
+            'store': 'postgres',
+            'csv_path': None,
+            'universe_version_id': store.active_version_id(),
+        }
+    return {
+        'store': 'csv',
+        'csv_path': str(store.resolved_path()),
+        'universe_version_id': None,
+    }
+
+
 def _row_to_listing(row) -> Listing:
     """
     Row -> Listing field mapping, per task-4-brief.md §1, exactly. `row` comes

@@ -123,7 +123,8 @@ def _caps_dict(caps):
 
 
 def build_run_block(caps, initial_deposit, risk_pct, universe_version=None, git_sha_value=None,
-                     variant=None, symbols=None, interval=None, admission_order=None):
+                     variant=None, symbols=None, interval=None, admission_order=None,
+                     registry_provenance=None):
     """
     The `run` block (EXECUTION_MODEL.md §6). `git_sha_value`: pass an already-
     resolved value (e.g. from this module's own git_sha()) — None here means
@@ -146,6 +147,17 @@ def build_run_block(caps, initial_deposit, risk_pct, universe_version=None, git_
     candidates (EXECUTION_MODEL.md §5) — same "None, never guessed" convention
     as `variant`/`symbols`/`interval` for a caller (analyze.py's --json-out
     run) with no portfolio run, hence no admission ordering, to report.
+
+    `registry_provenance` (final-review-wave FIX 1): pass registry.
+    store_provenance()'s return dict straight through — this module stays free
+    of any dependency on registry.py (same division of labour its own module
+    docstring already keeps with analyze.py/portfolio.py), so it takes the
+    already-built dict rather than importing registry itself and calling
+    _store() a second time. None only for a caller that never touched the
+    registry module at all (e.g. a hand-built report in a test); every real
+    --json-out call site passes the real value, because "which store served
+    this run" is knowable unconditionally, whether or not this particular run
+    happened to do any venue lookups.
     """
     return {
         'generated_at': _now_iso(),
@@ -160,6 +172,7 @@ def build_run_block(caps, initial_deposit, risk_pct, universe_version=None, git_
         'symbols': symbols,
         'interval': interval,
         'admission_order': admission_order,
+        'registry': registry_provenance,
     }
 
 
@@ -381,7 +394,7 @@ def build_portfolio_block(portfolio_result, variant):
 
 def build_report(series, caps, initial_deposit, risk_pct, portfolio=None,
                   universe_version=None, git_sha_value=..., variant=None, symbols=None, interval=None,
-                  admission_order=None):
+                  admission_order=None, registry_provenance=None):
     """
     The full consolidated object (EXECUTION_MODEL.md §6): `run`, `series[]` (each
     already carrying its own `variants[]` — see build_series_entry), and
@@ -398,6 +411,10 @@ def build_report(series, caps, initial_deposit, risk_pct, portfolio=None,
     parameters (rather than making a caller build the `run` block itself) so
     every caller keeps assembling the report through this one function.
 
+    `registry_provenance` (final-review-wave FIX 1): passed straight through to
+    build_run_block — see its docstring for the shape and why this module
+    accepts the already-built dict rather than importing registry.py itself.
+
     The result is a plain dict of JSON-native types (str/int/float/bool/None/
     dict/list only) — `series`/`portfolio` are sanitized defensively even though
     their own builders already should have produced JSON-native values, so this
@@ -410,7 +427,8 @@ def build_report(series, caps, initial_deposit, risk_pct, portfolio=None,
     report = {
         'run': build_run_block(caps, initial_deposit, risk_pct, universe_version, resolved_git_sha,
                                 variant=variant, symbols=symbols, interval=interval,
-                                admission_order=admission_order),
+                                admission_order=admission_order,
+                                registry_provenance=registry_provenance),
         'series': _sanitize(series),
     }
     if portfolio is not None:

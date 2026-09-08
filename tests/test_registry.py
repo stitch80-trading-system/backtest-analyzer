@@ -270,6 +270,59 @@ def test_store_selection_defaults_to_csv_when_no_dsn_is_set(monkeypatch):
     assert isinstance(registry._store(), registry_store.CsvStore)
 
 
+# --- FIX 1 (final-review wave): store_provenance() — "nothing in the analyzer's
+# output records which store was used". Two tests, one per store, deliberately
+# NOT collapsed into one parametrized test the way
+# test_both_stores_agree_on_every_venue_symbol is above: that test's assertion
+# is symmetric (both stores must agree), so one parametrized body reads fine;
+# these two assert different, store-specific shapes (a path vs an id), and the
+# csv one must keep running (and prove the csv branch) even in an environment
+# with no REGISTRY_DSN at all — bundling it with the postgres assertion into a
+# single test would make pytest.skip (see _lookup_via) skip the csv coverage
+# too. A fixture that only ever exercises one store proves nothing about the
+# other, which is the whole point of this field — so both must run wherever
+# REGISTRY_DSN permits it.
+
+
+def test_store_provenance_reports_csv_store_and_resolved_path(monkeypatch):
+    """
+    CSV branch: 'store' says csv, 'csv_path' is the resolved absolute path
+    _actually_ read (registry_store.DEFAULT_CSV_PATH here, no override set),
+    and 'universe_version_id' stays None — this run never touched Postgres.
+    """
+    monkeypatch.delenv('REGISTRY_DSN', raising=False)
+    monkeypatch.delenv('TRADING_REGISTRY_CSV', raising=False)
+
+    provenance = registry.store_provenance()
+
+    assert provenance == {
+        'store': 'csv',
+        'csv_path': str(registry_store.DEFAULT_CSV_PATH),
+        'universe_version_id': None,
+    }
+
+
+def test_store_provenance_reports_postgres_store_and_active_version_id(monkeypatch):
+    """
+    Postgres branch of the same fixture (see the csv test above for why both
+    must be exercised, not just one): 'store' says postgres,
+    'universe_version_id' is the real, live active universe_version.id, and
+    'csv_path' stays None — this run never touched the CSV. Skips without
+    REGISTRY_DSN, same convention as the other real-Postgres tests above.
+    """
+    if POSTGRES_TEST_DSN is None:
+        pytest.skip('REGISTRY_DSN not set -- see task-4-brief.md for the export recipe')
+    monkeypatch.delenv('TRADING_REGISTRY_CSV', raising=False)
+    monkeypatch.setenv('REGISTRY_DSN', POSTGRES_TEST_DSN)
+
+    provenance = registry.store_provenance()
+
+    assert provenance['store'] == 'postgres'
+    assert provenance['csv_path'] is None
+    assert isinstance(provenance['universe_version_id'], int)
+    assert provenance['universe_version_id'] > 0
+
+
 # --- Fix round 1: psycopg2 must be a lazy dependency of PostgresStore only ---
 #
 # task-4-findings-r1.md's Important finding: registry.py:22 does `import

@@ -1475,6 +1475,11 @@ def main():
             # stay None (report_json.build_run_block's own "not applicable,
             # never guessed" convention), same as universe_version above.
             symbols=[symbol],
+            # FIX 1 (final-review wave): which registry store backed this run's
+            # fee/funding lookups — csv path or live universe_version.id, never
+            # the DSN — so a sweep run without REGISTRY_DSN exported is never
+            # silently indistinguishable from a registry-backed one.
+            registry_provenance=registry.store_provenance(),
         )
         with open(args.json_out, 'w') as f:
             json.dump(report, f, indent=2)

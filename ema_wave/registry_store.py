@@ -43,8 +43,16 @@ except ImportError as exc:
 
 
 class Store(Protocol):
-    def rows(self, venue: str, wire_symbol: str) -> list[dict]:
-        """All rows matching (venue, wire_symbol), shaped as this module's docstring describes."""
+    def rows(self, venue: str, match_key: str) -> list[dict]:
+        """
+        All rows matching (venue, match_key), shaped as this module's docstring
+        describes. `match_key` is whichever column THIS store actually matches
+        on — CsvStore's own wire_symbol column for CsvStore, `storage_symbol`
+        for PostgresStore (see each implementation's docstring for the exact
+        value registry.lookup() passes) — never a single symbol namespace name
+        for both, since the two stores genuinely match on different ones
+        (task-4-findings-r1.md / the final-review-wave FIX 3 naming cleanup).
+        """
         ...
 
 
@@ -74,6 +82,18 @@ class CsvStore:
         override = os.environ.get('TRADING_REGISTRY_CSV')
         return Path(override).resolve() if override else DEFAULT_CSV_PATH
 
+    def resolved_path(self) -> Path:
+        """
+        The absolute path this store actually reads — same resolution
+        `_load_rows()` uses internally, exposed as its own public method rather
+        than a caller reaching into a private one. Provenance reporting
+        (registry.store_provenance(), the final-review-wave FIX 1: "nothing in
+        the analyzer's output records which store was used") is the reason this
+        exists — it's what lets a JSON report say exactly which file backed a
+        CSV-store run, not merely that it was "csv".
+        """
+        return self._csv_path()
+
     def _load_rows(self):
         """Re-reads and re-parses the CSV on every call — see the class docstring."""
         path = self._csv_path()
@@ -82,9 +102,12 @@ class CsvStore:
         with open(path, newline='') as f:
             return list(csv.DictReader(f))
 
-    def rows(self, venue: str, wire_symbol: str) -> list[dict]:
+    def rows(self, venue: str, match_key: str) -> list[dict]:
+        """`match_key` matches this store's own wire_symbol column directly —
+        the short reference ticker (e.g. 'BTC'), exactly what CsvStore's CSV
+        rows carry in that column."""
         return [row for row in self._load_rows()
-                if row['venue'].lower() == venue and row['wire_symbol'] == wire_symbol]
+                if row['venue'].lower() == venue and row['wire_symbol'] == match_key]
 
 
 class PostgresStore:
@@ -121,14 +144,15 @@ class PostgresStore:
             ) from _PSYCOPG2_IMPORT_ERROR
         self._dsn = dsn
 
-    def rows(self, venue: str, wire_symbol: str) -> list[dict]:
+    def rows(self, venue: str, match_key: str) -> list[dict]:
         """
-        `wire_symbol` here is whatever registry.lookup() decided to match on
-        for THIS store — for PostgresStore that's the untouched original
-        symbol (e.g. 'BTCUSDT'), because `storage_symbol` already carries the
-        full form and needs no suffix strip (task-4-brief.md's "one
-        behavioural difference" section). `venue` is already lower-cased by
-        the caller, matching how it's seeded.
+        `match_key` is the untouched original symbol (e.g. 'BTCUSDT') —
+        PostgresStore matches it against `storage_symbol`, the DB's API-ready
+        column, which already carries the full form and needs no suffix strip
+        (task-4-brief.md's "one behavioural difference" section) — unlike
+        CsvStore, which matches its own wire_symbol column instead (see that
+        class's rows()). `venue` is already lower-cased by the caller, matching
+        how it's seeded.
 
         `active_universe` carries one row per (listing, interval) — up to two
         rows (4h, 1d) per listing — but lookup() is interval-agnostic. SELECT
@@ -160,7 +184,7 @@ class PostgresStore:
         conn = psycopg2.connect(self._dsn, cursor_factory=psycopg2.extras.RealDictCursor)
         try:
             with conn.cursor() as cur:
-                cur.execute(query, (venue, wire_symbol))
+                cur.execute(query, (venue, match_key))
                 db_rows = cur.fetchall()
         finally:
             conn.close()
@@ -179,3 +203,41 @@ class PostgresStore:
             }
             for row in db_rows
         ]
+
+    def active_version_id(self) -> int:
+        """
+        The `universe_version.id` of the version `active_universe` is currently
+        built from — that view's own `version_id` column (see
+        devops/docker/init-scripts/006-instrument-registry.sql's view
+        definition), queried fresh on every call (no caching), same as rows().
+
+        Provenance reporting only (registry.store_provenance(), the
+        final-review-wave FIX 1) — never the DSN, which carries a password and
+        must never reach a file or log. This is the value that tells a reader
+        WHICH registry version a Postgres-backed run's numbers actually came
+        from, so a later screener re-run or a Postgres-only fee edit that bumps
+        the active version is visible in the report rather than silent.
+
+        Raises RuntimeError if `active_universe` doesn't resolve to exactly one
+        distinct version_id — zero means no active universe_version has any
+        members to read `version_id` off of, more than one is impossible given
+        the schema's own `universe_version_one_active_uq` index unless that
+        index was bypassed. Either way, never guessed: the same
+        never-a-silent-default stance rows()'s caller (registry.lookup()) takes
+        on listings, applied here to provenance instead.
+        """
+        query = 'SELECT DISTINCT version_id FROM active_universe'
+        conn = psycopg2.connect(self._dsn, cursor_factory=psycopg2.extras.RealDictCursor)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(query)
+                db_rows = cur.fetchall()
+        finally:
+            conn.close()
+
+        if len(db_rows) != 1:
+            raise RuntimeError(
+                f'expected exactly one active universe_version via active_universe, '
+                f'found {len(db_rows)}'
+            )
+        return db_rows[0]['version_id']

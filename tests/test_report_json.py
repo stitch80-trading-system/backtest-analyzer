@@ -233,6 +233,46 @@ def test_build_report_threads_admission_order_into_the_run_block():
     assert report['run']['admission_order'] == 'adx'
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# registry — FIX 1 (final-review wave, 2026-09-08): the final whole-branch review
+# of Phase 4 found that nothing in the analyzer's output records which registry
+# store (csv or postgres) actually served a run — harmless only because the
+# registry happens to be seeded from the same CSV it now overlays; a sweep run
+# without REGISTRY_DSN exported would otherwise produce pre-registry numbers
+# labelled as registry-backed with nothing here to reveal it. This module stays
+# free of any dependency on registry.py (see the module docstring), so it just
+# threads through whatever dict registry.store_provenance() built — the
+# store-specific tests for THAT function (both the csv and the postgres branch)
+# live in tests/test_registry.py, not here.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_build_run_block_carries_registry_provenance():
+    provenance = {'store': 'csv', 'csv_path': '/abs/path/universe.csv', 'universe_version_id': None}
+    run = report_json.build_run_block(
+        Caps(), initial_deposit=100_000.0, risk_pct=0.01, registry_provenance=provenance)
+    assert run['registry'] == provenance
+
+
+def test_build_run_block_registry_provenance_defaults_to_none():
+    """A caller with no registry.py dependency at all (e.g. a hand-built report
+    in a test) gets 'registry': null, never a fabricated value — same "None,
+    never guessed" convention as universe_version/variant/admission_order."""
+    run = report_json.build_run_block(Caps(), initial_deposit=100_000.0, risk_pct=0.01)
+    assert run['registry'] is None
+
+
+def test_build_report_threads_registry_provenance_into_the_run_block():
+    """build_report must actually forward this to build_run_block too, same
+    requirement as variant/symbols/interval/admission_order above."""
+    provenance = {'store': 'postgres', 'csv_path': None, 'universe_version_id': 3}
+    report = report_json.build_report(
+        series=[], caps=Caps(), initial_deposit=100_000.0, risk_pct=0.01,
+        registry_provenance=provenance, git_sha_value=None,
+    )
+    assert report['run']['registry'] == provenance
+    json.dumps(report)  # still round-trips
+
+
 def test_portfolio_block_carries_the_admission_order_a_real_run_portfolio_call_used():
     """Through build_portfolio_block, off a REAL run_portfolio() return dict —
     not a hand-built one — with a non-default admission_order, so this would
