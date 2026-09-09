@@ -102,3 +102,55 @@ def _dx(p, m, t):
     mdi = 100.0 * m / t
     s = pdi + mdi
     return 100.0 * abs(pdi - mdi) / s if s != 0.0 else 0.0
+
+
+def atr_series(candles, period=14):
+    """
+    ATR aligned 1:1 with `candles`, NaN until `period` True Range samples have
+    accumulated. Direct port of `AtrCalculator.kt`
+    (`trading-data-processing-core/.../indicator/AtrCalculator.kt`) -- NOT a
+    re-derivation, same provenance discipline as `adx_series` above.
+
+    True Range is max(h-l, |h-prev_close|, |l-prev_close|) -- the Phase 3 F1 fix
+    (`AtrCalculatorTest.kt`'s regression guard: the calculator used to read a
+    field RSI had already overwritten with the CURRENT bar's close, so both gap
+    terms always collapsed and TR silently degenerated to h-l on every bar). An
+    ATR computed from h-l alone understates every gap, and since it feeds both
+    the ATR_OFFSET stop and the ATR regime filter, that error would propagate
+    into every stop price and every filter decision in the sweep.
+
+    UNLIKE adx_series' DX buffer, this is a plain rolling SIMPLE MOVING AVERAGE
+    of the last `period` True Range values -- AtrCalculator.kt's own docstring
+    is explicit: "ATR = SMA of True Range over [length] periods", confirmed by
+    its test `ATR is the simple average of the last length True Range values,
+    and the buffer never grows past length`. It is NOT Wilder's recursive
+    exponential smoothing (an earlier draft of this port assumed Wilder
+    smoothing "matching adx_series' treatment"; that assumption was wrong --
+    verified against the engine's own stored `atr` column, where a
+    Wilder-smoothed port matched the seed bar exactly and then diverged
+    increasingly, growing to a max difference of 1291 over ~2,300 bars, the
+    unmistakable signature of the wrong smoothing formula). Concretely: a FIFO
+    of the last `period` true ranges, oldest evicted once the buffer exceeds
+    `period`, ATR = mean of the current buffer. A single large TR (e.g. a gap)
+    therefore affects ATR only while it remains inside the trailing window --
+    the effect ends the moment it is evicted, rather than fading out gradually.
+    """
+    n = len(candles)
+    out = [float('nan')] * n
+    if n == 0:
+        return out
+
+    trs = []
+    for i, c in enumerate(candles):
+        if i == 0:
+            tr = c['high'] - c['low']
+        else:
+            pc = candles[i - 1]['close']
+            tr = max(c['high'] - c['low'], abs(c['high'] - pc), abs(c['low'] - pc))
+
+        trs.append(tr)
+        if len(trs) > period:
+            trs.pop(0)
+
+        out[i] = sum(trs) / len(trs) if len(trs) == period else float('nan')
+    return out
