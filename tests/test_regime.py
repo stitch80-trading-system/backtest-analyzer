@@ -51,7 +51,12 @@ def _trending_series(n=80):
 def test_none_mode_is_identity():
     candles = _series()
     sigs = [signal(_time(10), 'BUY', close=100, sl=95), signal(_time(40), 'SELL', close=100, sl=105)]
-    assert filter_signals(sigs, candles, 'NONE') == sigs
+    result = filter_signals(sigs, candles, 'NONE')
+    assert result == sigs, 'NONE mode must return the same contents'
+    # Identity check: caller must receive a copy, not the original list.
+    # A regression to `return signals` would pass the == check but fail this,
+    # protecting against accidental mutations by callers affecting the input list.
+    assert result is not sigs
 
 
 def test_adx_drops_signals_below_threshold():
