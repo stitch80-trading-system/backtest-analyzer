@@ -85,16 +85,32 @@ def parse_time(val):
         val = val.rsplit('+', 1)[0]
     return datetime.strptime(val, '%Y-%m-%d %H:%M:%S')
 
-def load_signals(filepath):
+# The engine writes all three initial stop prices on every signal bar; sl_price is
+# whichever one the engine's own stop-loss.strategy selected. Sweeping the three is
+# therefore a read-time choice, not three engine runs.
+STOP_COLUMNS = ('sl_price', 'sl_atr_price', 'sl_swing_price', 'sl_ribbon_price')
+
+def load_signals(filepath, stop_column='sl_price'):
+    if stop_column not in STOP_COLUMNS:
+        raise ValueError(
+            f'unknown stop column {stop_column!r}; expected one of {STOP_COLUMNS}')
     signals = []
     with open(filepath) as f:
-        for row in csv.DictReader(f):
+        reader = csv.DictReader(f)
+        if reader.fieldnames is not None and stop_column not in reader.fieldnames:
+            raise ValueError(
+                f'{filepath} has no {stop_column!r} column -- it predates the engine '
+                f'commit that emits all three stop prices. Re-export it.')
+        for row in reader:
             signals.append({
                 'time': parse_time(row['open_time']),
                 'signal': row['signal'],
                 'signal_type': row['signal_type'],
                 'close': float(row['close']),
-                'sl_price': parse_float(row.get('sl_price', '')),
+                # Deliberately keyed 'sl_price' whatever column was read: every
+                # consumer downstream reads sig['sl_price'], and renaming it there
+                # would spread the sweep dimension across the whole simulator.
+                'sl_price': parse_float(row.get(stop_column, '')),
                 'sl_strategy': row.get('sl_strategy', ''),
                 'sl_pct': parse_float(row.get('sl_pct', '')),
             })
