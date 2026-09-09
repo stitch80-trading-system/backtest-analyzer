@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ADX (Average Directional Index) — ported from the engine, EMA Wave backtest.
+ADX (Average Directional Index) and ATR (Average True Range) — ported from the engine, EMA Wave backtest.
 
 `adx_series` below is a direct Python port of `AdxCalculator.kt`
 (`trading-data-processing-core/.../indicator/AdxCalculator.kt` — Wilder
