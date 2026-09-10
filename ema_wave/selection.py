@@ -164,6 +164,42 @@ def _pool(group_rows):
     guard 6 in _survives_guards below -- callers must apply the same
     finite-PF exclusion to this pooled result as to an individual cell;
     select_best does.
+
+    MISSING: a concentration guard. This function has no way to see that a
+    pooled profit factor is mostly one series -- it sums gross_profit and
+    gross_loss and returns a ratio, and that ratio is exactly right by the
+    rule this module uses (POOLING ACROSS SERIES above); "exactly right" and
+    "not dominated by one instrument" are different properties, and nothing
+    here or in select_best checks the second one. A
+    `max_series_gross_profit_share` computed here (each contributing row's
+    gross_profit as a fraction of the group's summed gross_profit) and
+    filtered in select_best beside `math.isfinite` -- the same place
+    `min_trades` already sits -- would catch it. Four measured instances in
+    Phase 7 alone, none caught by any existing guard, none found by this
+    pipeline (all found by a person checking composition by hand after the
+    fact):
+
+      - L1's train PF of 5.887 was 78% DOGEUSDT: 21 trades, +501.8%, clearing
+        min_trades=20 by exactly one trade, inverting to PF 0.068 out of
+        sample and carrying 60% of the pooled test loss.
+      - The ATR regime filter's pooled test PF of 1.604 (vs the shipped
+        NONE's 1.305) was 35.3% ZECUSDT; ex-ZECUSDT it is 1.089 vs 1.067 -- a
+        +0.30 PF edge collapsing to +0.02.
+      - RECENT_SWING's pooled test PF of 1.635 (vs the shipped ATR_OFFSET's
+        1.305) was 35.9% ZECUSDT; ex-ZECUSDT it is 1.093 vs 1.067 -- the same
+        collapse, on a different sweep axis (stop strategy, not filter mode).
+      - RIBBON_OFFSET's pooled test PF of 1.323 was 22.4% ZECUSDT, and even
+        the shipped ATR_OFFSET/NONE baseline itself is 22.0% ZECUSDT -- the
+        same single series sits at 22-36% of pooled test gross profit across
+        every stop strategy swept, not only the ones that looked like a real
+        lever.
+
+    Deliberately NOT implemented here: adding it changes selection and would
+    require re-running selection, the granularity ladder, and re-verifying
+    every published figure downstream of either -- a phase's worth of work to
+    add a guard that would, on this evidence, only strengthen an already
+    negative conclusion (nothing in Phase 7 cleared the gate either way).
+    Left for the next session whose work depends on trusting a pooled figure.
     """
     total_trades = sum(r['metrics']['total'] for r in group_rows)
     total_gross_profit = sum(r['metrics']['gross_profit'] for r in group_rows)

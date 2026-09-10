@@ -16,7 +16,11 @@ import pytest
 from ema_wave.analyze import load_signals
 
 HEADER = 'open_time,signal,signal_type,close,sl_strategy,sl_pct,sl_price,sl_atr_price,sl_swing_price,sl_ribbon_price\n'
-ROW = '2024-01-01 00:00:00+00,BUY,EMA21_CONFLUENCE,100.0,ATR_OFFSET,5.0,95.0,95.0,92.5,97.25\n'
+# sl_price and sl_atr_price are deliberately DIFFERENT (95.0 vs 96.0): if they
+# were equal, test_defaults_to_sl_price below could not tell "correctly
+# defaulted to sl_price" apart from "accidentally read sl_atr_price instead"
+# -- both would read 95.0 either way. See that test's own docstring.
+ROW = '2024-01-01 00:00:00+00,BUY,EMA21_CONFLUENCE,100.0,ATR_OFFSET,5.0,95.0,96.0,92.5,97.25\n'
 
 
 @pytest.fixture
@@ -27,13 +31,17 @@ def signals_csv(tmp_path):
 
 
 def test_defaults_to_sl_price(signals_csv):
+    """Must read 95.0 (sl_price), not 96.0 (sl_atr_price) -- the fixture ROW
+    keeps the two deliberately distinct so this assertion actually
+    distinguishes "defaulted to sl_price" from "defaulted to sl_atr_price"
+    instead of passing either way."""
     rows = load_signals(signals_csv)
     assert rows[0]['sl_price'] == 95.0
 
 
 @pytest.mark.parametrize('column,expected', [
     ('sl_price', 95.0),
-    ('sl_atr_price', 95.0),
+    ('sl_atr_price', 96.0),
     ('sl_swing_price', 92.5),
     ('sl_ribbon_price', 97.25),
 ])
