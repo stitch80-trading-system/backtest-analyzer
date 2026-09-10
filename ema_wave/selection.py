@@ -49,36 +49,43 @@ POOLING ACROSS SERIES (L1-L4)
 ------------------------------
 At every level except L5, one scope (an interval, a family, a cluster, or all
 of '*') spans several symbol:interval series, so a configuration's score for
-that scope has to combine one number per series into one. The correct
-combination is to POOL trades -- sum gross_profit and gross_loss across the
-scope's series for that configuration and divide -- rather than average the
-series' own profit factors: an unweighted average lets a thin-but-wild series
-(say 21 trades at PF 10) outvote a series that actually carried the scope
-(500 trades at PF 1.3). That is the same failure the min_trades guard exists
-to stop, just moved up a level -- see
-test_thin_wild_series_cannot_win_a_scope_via_plain_averaging in
-tests/test_selection.py for a worked, decisive example.
+that scope has to combine one number per series into one. The combination is
+POOLED PROFIT FACTOR: sum gross_profit and gross_loss across the scope's
+series for that configuration, then take ONE ratio of the sums --
 
-LIMITATION: `compute_stats` does not return gross_profit / gross_loss, only
-their ratio (`profit_factor`) -- confirmed against analyze.py's compute_stats,
-which computes `gross_profit` and `gross_loss` as locals and never puts them
-in the dict it returns. backtest_result rows (report_json.py serializes that
-same dict verbatim into `metrics`) therefore never carry them either, so
-literal pooling is not available from this data, in fabricated test rows or
-in production ones. The proxy used here is a TRADE-COUNT-WEIGHTED MEAN of
-profit_factor:
+    pooled_pf = sum(gross_profit_i for each series i) / sum(gross_loss_i for each series i)
 
-    pooled_pf = sum(pf_i * total_i for each series i) / sum(total_i)
+-- the ratio the combined book across every contributing series would
+actually have scored, not an average of the series' own ratios. `_pool`
+below does exactly this: compute_stats (analyze.py) returns gross_profit and
+gross_loss alongside profit_factor for exactly this reason, and
+report_json.py carries them into `backtest_result.metrics` verbatim, so both
+are available on fabricated test rows and production ones alike.
 
-This preserves the one property that matters for the guard above -- a series
-is weighted by how much it actually traded, so a 21-trade series cannot
-outvote a 500-trade one -- but it is not the number true pooling would
-produce whenever series differ in average win/loss SIZE rather than just
-trade count (a series that wins often-but-small and loses rarely-but-huge
-carries the same weight here as one with symmetric win/loss sizes, even
-though its gross-dollar contribution to a true pool would differ). If a later
-task adds gross_profit/gross_loss to backtest_result, replace `_pool` below
-with literal summation; nothing else in this module would need to change.
+This rules out two different naive combinations, not one:
+
+  - An UNWEIGHTED average of per-series profit_factor lets a thin-but-wild
+    series (say 21 trades at PF 10) outvote a series that actually carried
+    the scope (500 trades at PF 1.3). That is the same failure the
+    min_trades guard exists to stop, just moved up a level -- see
+    test_thin_wild_series_cannot_win_a_scope_via_plain_averaging in
+    tests/test_selection.py for a worked, decisive example.
+  - A TRADE-COUNT-WEIGHTED MEAN of per-series profit_factor
+    (`sum(pf_i * total_i) / sum(total_i)` -- this module's rule before this
+    pooling was made literal) fixes the averaging problem above but is still
+    not the ratio of sums whenever series differ in average win/loss DOLLAR
+    size rather than just trade count: a series that traded a large notional
+    at a weak PF and one that traded a tiny notional at a strong PF pool very
+    differently under the two rules -- see
+    test_pooled_profit_factor_differs_from_trade_count_weighted_mean in
+    tests/test_selection.py for a worked, decisive example where the two
+    rules crown different configurations.
+
+A pooled gross_loss of exactly 0 (no losing trade anywhere in the group,
+across every contributing series that config has) makes the ratio above
+float('inf'). This is the same hazard guard 6 below stops at the single-cell
+level; `select_best` stops it again here, after pooling and before ranking --
+see test_pooled_gross_loss_of_zero_is_excluded_like_infinite_profit_factor.
 """
 import math
 
@@ -144,14 +151,25 @@ def _survives_guards(row, min_trades):
 
 def _pool(group_rows):
     """
-    Trade-count-weighted mean profit_factor across `group_rows` (all rows for
-    one configuration within one scope, one row per contributing series). See
-    the module docstring's POOLING ACROSS SERIES section. Returns
-    (pooled_profit_factor, total_trades).
+    Pooled profit factor across `group_rows` (all rows for one configuration
+    within one scope, one row per contributing series): the ratio of summed
+    gross_profit to summed gross_loss -- what the combined book across every
+    contributing series would actually have scored, not an average of the
+    series' own ratios. See the module docstring's POOLING ACROSS SERIES
+    section. Returns (pooled_profit_factor, total_trades).
+
+    gross_loss is summed as the positive magnitude compute_stats stores it as
+    (see analyze.py's compute_stats). A summed gross_loss of exactly 0 (no
+    losing trade anywhere in the group) yields float('inf') here, mirroring
+    guard 6 in _survives_guards below -- callers must apply the same
+    finite-PF exclusion to this pooled result as to an individual cell;
+    select_best does.
     """
     total_trades = sum(r['metrics']['total'] for r in group_rows)
-    weighted_sum = sum(r['metrics']['profit_factor'] * r['metrics']['total'] for r in group_rows)
-    return weighted_sum / total_trades, total_trades
+    total_gross_profit = sum(r['metrics']['gross_profit'] for r in group_rows)
+    total_gross_loss = sum(r['metrics']['gross_loss'] for r in group_rows)
+    pooled_pf = total_gross_profit / total_gross_loss if total_gross_loss > 0 else float('inf')
+    return pooled_pf, total_trades
 
 
 def select_best(rows, level, min_trades=20):
@@ -159,8 +177,10 @@ def select_best(rows, level, min_trades=20):
     Best V1-SL configuration per scope at `level`, chosen using
     `eval_window == 'train'` rows only -- the test window is never read by
     this function. Returns {scope_key: winning_config}; a scope with no
-    surviving cells is simply absent from the result, never present with a
-    null or empty value.
+    surviving cells -- or where every surviving config's pooled profit
+    factor is infinite (see POOLING ACROSS SERIES in the module docstring)
+    -- is simply absent from the result, never present with a null or empty
+    value.
 
     `level` is one of 'L1'..'L5' (see the module docstring's table for scope
     keys). L0 is not selected: use the SHIPPED_CONFIG constant directly.
@@ -196,8 +216,15 @@ def select_best(rows, level, min_trades=20):
             by_config.setdefault(config_key, []).append(row)
 
         pooled = {config_key: _pool(group_rows) for config_key, group_rows in by_config.items()}
-        best_config_key = max(pooled, key=lambda k: pooled[k][0])
-        best_pf, best_total_trades = pooled[best_config_key]
+        # A pooled gross_loss of exactly 0 makes _pool return float('inf') --
+        # the same hazard guard 6 excludes at the single-cell level, mirrored
+        # here after pooling: drop it before ranking, not after, or an
+        # infinite pooled PF wins the scope automatically.
+        finite_pooled = {k: v for k, v in pooled.items() if math.isfinite(v[0])}
+        if not finite_pooled:
+            continue
+        best_config_key = max(finite_pooled, key=lambda k: finite_pooled[k][0])
+        best_pf, best_total_trades = finite_pooled[best_config_key]
 
         winner = dict(zip(_CONFIG_FIELDS, best_config_key))
         winner['profit_factor'] = best_pf

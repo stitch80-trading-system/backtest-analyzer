@@ -12,12 +12,40 @@ from ema_wave.selection import SHIPPED_CONFIG, select_best
 
 def _row(symbol='BTCUSDT', interval='1d', variant='V1-SL', stop='ATR_OFFSET',
          mode='NONE', thr=None, toggles='E,M,R', window='train',
-         pf=1.5, trades=50, family='crypto', cluster='majors'):
+         pf=1.5, trades=50, family='crypto', cluster='majors',
+         gross_profit=None, gross_loss=None):
+    """
+    `pf`/`trades` alone are enough for any test that only reads a single
+    series' own ratio (most tests below): gross_profit/gross_loss are
+    derived to be consistent with `pf` -- gross_loss = trades, gross_profit
+    = pf * trades; gross_loss = 0 when pf is float('inf'), matching
+    compute_stats' own "gross_loss == 0 => profit_factor is inf" rule --
+    whenever neither is passed explicitly. Since a single-row scope+config
+    group pools to exactly that row's own ratio, this keeps every such test
+    working off `pf` alone, unchanged.
+
+    Tests that pool multiple series into one scope+config (the POOLING
+    ACROSS SERIES tests below) pass `gross_profit`/`gross_loss` explicitly
+    instead, since the pooled ratio depends on actual dollar magnitudes, not
+    on `pf`/`trades` alone. `pf` is then used exactly as given -- it is
+    never recomputed from gross_profit/gross_loss -- so a test can also set
+    them inconsistently on purpose, to isolate the pooled-level
+    gross_loss==0 guard from the per-cell isfinite guard (see
+    test_pooled_gross_loss_of_zero_is_excluded_like_infinite_profit_factor).
+    """
+    if gross_profit is None and gross_loss is None:
+        if pf == float('inf'):
+            gross_loss = 0
+            gross_profit = trades
+        else:
+            gross_loss = trades
+            gross_profit = pf * trades
     return {'symbol': symbol, 'interval': interval, 'variant': variant,
             'stop_strategy': stop, 'filter_mode': mode, 'filter_threshold': thr,
             'entry_toggles': toggles, 'eval_window': window, 'signal_type': None,
             'family': family, 'cluster_id': cluster, 'capital_eligible': True,
-            'metrics': {'profit_factor': pf, 'total': trades, 'return_pct': 10.0}}
+            'metrics': {'profit_factor': pf, 'total': trades, 'return_pct': 10.0,
+                        'gross_profit': gross_profit, 'gross_loss': gross_loss}}
 
 
 def test_shipped_config_is_the_real_default():
@@ -174,40 +202,51 @@ def test_scope_with_no_eligible_rows_is_simply_absent():
     assert set(best) == {'1d'}
 
 
-def test_pooling_is_trade_count_weighted_not_a_simple_average():
+def test_pooling_sums_gross_dollars_not_a_simple_average_of_ratios():
     """
-    Two series share a config: 60 trades @ pf=1.0, 20 trades @ pf=5.0 (both
-    clear the default min_trades=20, so both reach pooling). A plain average
-    of the two ratios reads 3.0; weighted by trade count (this module's rule
-    -- see selection.py's module docstring) reads
-    (60*1.0 + 20*5.0) / 80 = 2.0.
+    Two series share a config, both clearing the default min_trades=20: one
+    with 60 trades that grossed a lot of dollars at a weak ratio
+    (gross_profit=6_000, gross_loss=6_000, PF 1.0), one with 20 trades that
+    grossed far fewer dollars at a strong ratio (gross_profit=1_000,
+    gross_loss=200, PF 5.0). Pooling sums gross_profit and gross_loss across
+    both, then takes ONE ratio -- (6_000+1_000) / (6_000+200) = 7_000/6_200
+    ~= 1.129 -- dominated by the series that actually moved the money, not
+    the one with the flashier ratio. A plain average of the two ratios would
+    read 3.0.
     """
     rows = [
-        _row(symbol='AAA', interval='1d', pf=1.0, trades=60),
-        _row(symbol='BBB', interval='1d', pf=5.0, trades=20),
+        _row(symbol='AAA', interval='1d', trades=60, gross_profit=6_000, gross_loss=6_000),
+        _row(symbol='BBB', interval='1d', trades=20, gross_profit=1_000, gross_loss=200),
     ]
     best = select_best(rows, 'L2')
-    assert best['1d']['profit_factor'] == pytest.approx(2.0)
+    assert best['1d']['profit_factor'] == pytest.approx(7_000 / 6_200)
     assert best['1d']['total_trades'] == 80
 
 
 def test_thin_wild_series_cannot_win_a_scope_via_plain_averaging():
     """
     Decisive version of the pooling test: constructed so a plain average of
-    per-series profit factors would crown a different config than trade-count
-    weighting does.
+    per-series profit factors would crown a different config than pooling
+    (the ratio of summed gross_profit/gross_loss) does. Since neither row
+    passes gross_profit/gross_loss explicitly, `_row`'s default derivation
+    ties dollar size to trade count 1:1, so the pooled ratio below happens to
+    equal what a trade-count-weighted mean would also give -- this test's
+    job is only "not a plain average" of per-series ratios.
+    test_pooled_profit_factor_differs_from_trade_count_weighted_mean is the
+    one that pins pooling against trade-count weighting specifically, with
+    dollar size deliberately decoupled from trade count.
 
     Config 'E' (thin & wild): 21 trades @ pf=10.0, 500 trades @ pf=1.05.
       plain average    = (10.0 + 1.05) / 2   = 5.525
-      weighted pooling  = (10.0*21 + 1.05*500) / 521 ~= 1.4107
+      pooled (ratio of sums) = (10.0*21 + 1.05*500) / 521 ~= 1.4107
 
     Config 'E,M' (consistent): 21 trades @ pf=1.5, 500 trades @ pf=1.5.
       plain average    = 1.5
-      weighted pooling  = 1.5
+      pooled (ratio of sums) = 1.5
 
-    Plain averaging would crown 'E' (5.525 > 1.5). Trade-count weighting must
-    crown 'E,M' (1.5 > 1.4107) instead -- exactly the "thin series with a wild
-    PF dominates a scope" failure the task brief calls out.
+    Plain averaging would crown 'E' (5.525 > 1.5). Pooling must crown 'E,M'
+    (1.5 > 1.4107) instead -- exactly the "thin series with a wild PF
+    dominates a scope" failure the task brief calls out.
     """
     rows = [
         _row(symbol='SYM_X', interval='1d', toggles='E', pf=10.0, trades=21),
@@ -218,3 +257,83 @@ def test_thin_wild_series_cannot_win_a_scope_via_plain_averaging():
     best = select_best(rows, 'L2')
     assert best['1d']['entry_toggles'] == 'E,M'
     assert best['1d']['profit_factor'] == pytest.approx(1.5)
+
+
+def test_pooled_profit_factor_differs_from_trade_count_weighted_mean():
+    """
+    The decisive test for this change: pooling now sums gross_profit and
+    gross_loss across every contributing series and takes ONE ratio (see
+    selection.py's POOLING ACROSS SERIES), not a trade-count-weighted mean of
+    each series' own profit_factor -- the module's old rule. This scope is
+    built, with dollar size deliberately decoupled from trade count, so the
+    two rules crown different configs.
+
+    Config 'E' -- a big series at a thin margin, a tiny series at a huge one:
+      series BIG:   180 trades, gross_profit=110_000, gross_loss=100_000 (PF 1.1)
+      series SMALL:  25 trades, gross_profit=    500, gross_loss=   100  (PF 5.0)
+      trade-count-weighted mean = (1.1*180 + 5.0*25) / 205        ~= 1.5756
+      pooled (ratio of sums)    = (110_000+500) / (100_000+100)   ~= 1.1039
+
+    Config 'E,M' -- both series at the same PF, so both rules agree at 1.3:
+      series BIG:   180 trades, gross_profit=130_000, gross_loss=100_000 (PF 1.3)
+      series SMALL:  25 trades, gross_profit=    130, gross_loss=   100  (PF 1.3)
+      trade-count-weighted mean = 1.3
+      pooled (ratio of sums)    = 1.3
+
+    Trade-count-weighted mean would crown 'E' (~1.5756 > 1.3). Pooling by
+    ratio of sums must crown 'E,M' instead (1.3 > ~1.1039) -- proof that
+    literal pooling, not the trade-count-weighted proxy it replaced, is what
+    ships. Verified by temporarily restoring the old weighted-mean formula in
+    `_pool` and confirming this exact test then picks 'E' instead (see the
+    task report).
+    """
+    rows = [
+        _row(symbol='BIG', interval='1d', toggles='E', pf=1.1, trades=180,
+             gross_profit=110_000, gross_loss=100_000),
+        _row(symbol='SMALL', interval='1d', toggles='E', pf=5.0, trades=25,
+             gross_profit=500, gross_loss=100),
+        _row(symbol='BIG', interval='1d', toggles='E,M', pf=1.3, trades=180,
+             gross_profit=130_000, gross_loss=100_000),
+        _row(symbol='SMALL', interval='1d', toggles='E,M', pf=1.3, trades=25,
+             gross_profit=130, gross_loss=100),
+    ]
+    best = select_best(rows, 'L2')
+    assert best['1d']['entry_toggles'] == 'E,M'
+    assert best['1d']['profit_factor'] == pytest.approx(1.3)
+
+
+def test_pooled_gross_loss_of_zero_is_excluded_like_infinite_profit_factor():
+    """
+    _pool sums gross_loss across every contributing series for a config; a
+    sum of exactly 0 means no losing trade anywhere in the group, and _pool
+    returns float('inf') for it (see _pool's docstring) -- the same hazard
+    guard 6 excludes at the single-cell level via profit_factor.
+
+    A single real compute_stats row can never reach _pool with gross_loss==0
+    and a finite profit_factor at the same time: compute_stats itself sets
+    profit_factor to inf whenever gross_loss isn't > 0, so guard 6 would
+    already have excluded a genuine row before pooling ever saw it. This row
+    is deliberately constructed with an inconsistent profit_factor (finite,
+    passes guard 6) alongside gross_profit=gross_loss=0, to isolate testing
+    the pooled-level guard on its own -- select_best must not let an infinite
+    pooled ratio win a scope just because no individual row happened to trip
+    guard 6.
+    """
+    rows = [_row(toggles='E,M,R', pf=2.0, trades=25, gross_profit=0, gross_loss=0)]
+    assert select_best(rows, 'L5') == {}
+
+
+def test_pooled_gross_loss_of_zero_never_wins_a_scope_with_a_real_alternative():
+    """
+    Companion to the test above: a scope with two configs, one pooling to an
+    infinite ratio (gross_loss==0 across its group, constructed the same
+    deliberately-inconsistent way) and one with a normal finite pooled ratio,
+    must pick the finite one -- an infinite pooled PF must not win just
+    because it is technically the max().
+    """
+    rows = [
+        _row(toggles='E', pf=2.0, trades=25, gross_profit=0, gross_loss=0),
+        _row(toggles='E,M', pf=1.3, trades=25, gross_profit=130, gross_loss=100),
+    ]
+    best = select_best(rows, 'L5')
+    assert best['BTCUSDT:1d']['entry_toggles'] == 'E,M'

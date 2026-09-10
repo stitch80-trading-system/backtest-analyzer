@@ -73,6 +73,30 @@ def test_compute_stats_reports_cost_totals_and_costs_modelled_flag():
     assert stats['costs_modelled'] is True
 
 
+def test_gross_profit_and_gross_loss_are_returned_as_positive_magnitudes():
+    """
+    gross_profit and gross_loss are profit_factor's numerator/denominator,
+    already computed as locals -- kept in the returned dict (not recomputed)
+    so a caller pooling many series (ema_wave/selection.py's L1-L4
+    granularity levels) can sum them and take one true ratio of sums instead
+    of averaging each series' own ratio. gross_loss is stored as a POSITIVE
+    magnitude, same convention as avg_loss -- a sign error here would
+    silently invert every pooled ratio.
+    """
+    trades = [
+        _trade(100.0, 'Closed by opposite signal'),
+        _trade(50.0, 'Closed by opposite signal'),
+        _trade(-30.0, 'Stopped out'),
+        _trade(-20.0, 'Stopped out'),
+    ]
+
+    stats = compute_stats(trades, 'test', costs_modelled=True)
+
+    assert stats['gross_profit'] == 150.0
+    assert stats['gross_loss'] == 50.0  # positive magnitude, not -50.0
+    assert stats['profit_factor'] == pytest.approx(150.0 / 50.0)
+
+
 def test_compute_stats_costs_modelled_false_is_reported():
     """A Tier B (proxy) run must report costs_modelled=False — never read as after-cost."""
     trades = [_trade(pnl=100.0, status='Closed by opposite signal', gross_pnl=100.0)]

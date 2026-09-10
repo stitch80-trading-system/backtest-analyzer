@@ -826,6 +826,16 @@ def compute_stats(trades, label, costs_modelled):
         'avg_win': avg_win,
         'avg_loss': avg_loss,
         'profit_factor': pf,
+        # The numerator/denominator behind profit_factor, kept alongside the
+        # ratio (not recomputed -- both are already in scope above) so a
+        # caller pooling many series -- e.g. ema_wave/selection.py's L1-L4
+        # granularity levels -- can sum them and take one true ratio of sums,
+        # rather than averaging each series' own ratio. gross_loss is a
+        # POSITIVE MAGNITUDE (it was abs()'d above, same convention as
+        # avg_loss) -- pool it as-is; negating it would silently invert every
+        # pooled ratio.
+        'gross_profit': gross_profit,
+        'gross_loss': gross_loss,
         'max_dd': max_dd,
         'max_dd_pct': max_dd_pct,
         'stopped': stopped,
