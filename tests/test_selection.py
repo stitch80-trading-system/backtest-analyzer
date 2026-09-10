@@ -337,3 +337,49 @@ def test_pooled_gross_loss_of_zero_never_wins_a_scope_with_a_real_alternative():
     ]
     best = select_best(rows, 'L5')
     assert best['BTCUSDT:1d']['entry_toggles'] == 'E,M'
+
+
+def test_per_row_infinite_pf_is_excluded_before_pooling_in_a_multi_series_scope():
+    """
+    The per-row isfinite guard (guard 6 in _survives_guards) and the pooled
+    gross_loss guard (applied in select_best after pooling) are mathematically
+    distinct only when a scope has more than one series. Every existing inf-PF
+    test uses a single-row group (L5), so the two guards are identical and the
+    pooled guard silently subsumes the per-row one -- removing the per-row
+    check leaves all 23 tests passing.
+
+    This test uses a multi-series scope (L2, two symbols at the same interval)
+    whose combined gross_loss stays positive. Only the per-row guard can
+    exclude the all-winning row before it's pooled; the pooled guard cannot
+    catch it because the pool's numerator (profit from all-winner) is
+    non-zero while the denominator (combined losses) is still > 0.
+
+    Config 'E' (contains all-winner):
+      - BTCUSDT: 100 trades, PF 1.11, gross_profit=111, gross_loss=100
+      - ETHUSDT (all-winner): 50 trades, PF inf, gross_profit=50, gross_loss=0
+      - Pooled: (111+50)/(100+0) = 161/100 = 1.61
+
+    Config 'E,M' (consistently normal):
+      - BTCUSDT: 100 trades, PF 1.17, gross_profit=117, gross_loss=100
+      - ETHUSDT: 50 trades, PF 1.17, gross_profit=58.5, gross_loss=50
+      - Pooled: (117+58.5)/(100+50) = 175.5/150 = 1.17
+
+    With the per-row guard, 'E,M' wins at 1.17 (all-winner row is excluded
+    before pooling). Without it, 'E' wins at 1.61 (the all-winner row's profit
+    lands in the numerator while its zero loss contributes nothing to the
+    denominator, inflating the pool).
+    """
+    rows = [
+        # Config 'E': BTCUSDT normal, ETHUSDT all-winner
+        _row(symbol='BTCUSDT', interval='1d', toggles='E', pf=1.11, trades=100,
+             gross_profit=111, gross_loss=100),
+        _row(symbol='ETHUSDT', interval='1d', toggles='E', pf=float('inf'), trades=50,
+             gross_profit=50, gross_loss=0),
+        # Config 'E,M': both normal
+        _row(symbol='BTCUSDT', interval='1d', toggles='E,M', pf=1.17, trades=100,
+             gross_profit=117, gross_loss=100),
+        _row(symbol='ETHUSDT', interval='1d', toggles='E,M', pf=1.17, trades=50,
+             gross_profit=58.5, gross_loss=50),
+    ]
+    best = select_best(rows, 'L2')
+    assert best['1d']['entry_toggles'] == 'E,M'
