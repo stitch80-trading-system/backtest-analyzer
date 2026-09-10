@@ -172,6 +172,70 @@ def _pool(group_rows):
     return pooled_pf, total_trades
 
 
+def _config_field(config_key, field_name):
+    """Read one named field back out of a `_CONFIG_FIELDS`-ordered tuple key
+    (a by_config dict key) -- used by the tie-break cascade below, which needs
+    to inspect entry_toggles/stop_strategy/filter_mode/filter_threshold on
+    config_keys without threading a second (key -> row) lookup through every
+    stage."""
+    return config_key[_CONFIG_FIELDS.index(field_name)]
+
+
+def _entry_toggle_count(entry_toggles):
+    """Number of individual entry triggers a canonical 'E,M,R'-style string
+    names -- the comma count. Used by the tie-break cascade's stage 2 (see
+    select_best's docstring): 'E' is 1, 'E,M,R' is 3."""
+    return len(entry_toggles.split(','))
+
+
+def _tiebreak_sort_key(config_key):
+    """
+    Stage-3 (last-resort) tie-break key: (stop_strategy, filter_mode,
+    filter_threshold, entry_toggles), ascending -- see select_best's
+    docstring for why this stage exists and why its direction is arbitrary.
+
+    filter_threshold is NULL for NONE/ATR filter modes, and Python 3 raises
+    TypeError comparing None to a float directly, so it cannot be sorted on
+    as-is. It is mapped to (False, 0.0) here and every real threshold to
+    (True, value) -- which sorts every NULL before every real threshold, a
+    fixed convention chosen only to keep the tuple comparable, not because
+    NULL is meant to "win" or "lose" this stage.
+    """
+    threshold = _config_field(config_key, 'filter_threshold')
+    threshold_key = (threshold is not None, threshold if threshold is not None else 0.0)
+    return (_config_field(config_key, 'stop_strategy'), _config_field(config_key, 'filter_mode'),
+            threshold_key, _config_field(config_key, 'entry_toggles'))
+
+
+def _break_tie(tied_config_keys, by_config):
+    """
+    Narrows `tied_config_keys` (config_keys already known to share the
+    winning pooled profit_factor for one scope) down to exactly one, applying
+    the cascade documented in select_best's own docstring one stage at a
+    time. Each stage either leaves its input untouched (a single remaining
+    candidate: nothing left to break) or narrows to the subset that ALSO ties
+    on that stage's own criterion, so the next stage only ever sees genuine
+    remaining ties -- never re-litigates a distinction an earlier stage
+    already made. The final stage (sorted, ascending, by
+    _tiebreak_sort_key) always fully resolves whatever reaches it, because
+    two different config_keys can never share every one of
+    (stop_strategy, filter_mode, filter_threshold, entry_toggles) -- variant
+    is constant (guard 4: only V1-SL survives), so those four fields are
+    exactly what makes two config_keys distinct in the first place.
+    """
+    tied = tied_config_keys
+    if len(tied) > 1:
+        best_series_count = max(len(by_config[k]) for k in tied)
+        tied = [k for k in tied if len(by_config[k]) == best_series_count]
+    if len(tied) > 1:
+        fewest_toggles = min(_entry_toggle_count(_config_field(k, 'entry_toggles')) for k in tied)
+        tied = [k for k in tied
+                if _entry_toggle_count(_config_field(k, 'entry_toggles')) == fewest_toggles]
+    if len(tied) > 1:
+        tied = sorted(tied, key=_tiebreak_sort_key)
+    return tied[0]
+
+
 def select_best(rows, level, min_trades=20):
     """
     Best V1-SL configuration per scope at `level`, chosen using
@@ -196,6 +260,54 @@ def select_best(rows, level, min_trades=20):
         configuration) survived the guards for this scope -- e.g. "best of
         270" -- the number that makes the holdout meaningful rather than
         pedantic.
+
+    TIE-BREAK CASCADE
+    ------------------
+    A pooled-profit-factor tie is common, not a hypothetical edge case:
+    measured on the Phase 7 sweep, 9 of 10 L4 scopes and 20 of 27 L5 scopes
+    land on an exact pooled-PF tie across 2-4 configs. Resolving a tie by
+    "whichever config the input happened to present first" -- Python's own
+    max() behaviour, and this function's behaviour before this cascade
+    existed -- is silently arbitrary and physical-row-order dependent: an
+    independently-computed ranking, working from the identical PF and
+    trade-count figures, landed on a materially different live config for 7
+    of those 10 L4 scopes (e.g. standalone:AAVE ties across
+    'E' / 'E,M' / 'E,M,R' / 'E,R' -- one entry trigger vs three, behaviourally
+    identical on the training window and materially different live). Ties
+    are broken, in order, by:
+
+      1. THE LARGER series_count -- a config that pooled the same profit
+         factor across more contributing series is better evidenced (that
+         figure held up across a wider set of series, not just one or two)
+         and more likely to generalise than one that reached the same number
+         from fewer, possibly luckier, series.
+      2. THEN THE FEWER entry toggles (the comma-count of `entry_toggles`,
+         e.g. 'E' is 1, 'E,M,R' is 3) -- a simpler configuration is less
+         likely to be a curve-fit to this particular training window, and is
+         cheaper to reason about (and explain) live.
+      3. THEN LEXICOGRAPHIC ORDER on (stop_strategy, filter_mode,
+         filter_threshold, entry_toggles), ascending, taking the first --
+         purely to make the result total (every tie eventually resolves to
+         exactly one winner) and exactly reproducible run over run. There is
+         nothing principled about which stop_strategy or filter_mode
+         alphabetically precedes another; this stage exists only so two runs
+         over the same rows can never disagree, not because "first
+         alphabetically" is a better config.
+
+    This cascade only ever activates among configs that already pooled to
+    the EXACT SAME profit_factor -- see _break_tie -- it never overrides a
+    config that pooled a genuinely higher profit factor, and it can never
+    reach a scope with only one finite-pooled config.
+
+    L5's own scope is a single symbol:interval series, so series_count is
+    always 1 for every config at L5 (see the module docstring: a real
+    backtest_result row is unique per symbol/interval/config/eval_window, so
+    one series can contribute at most one row to any one L5 config). Stage 1
+    can therefore never distinguish anything at L5, and every L5 tie falls
+    straight through to stage 2 (entry-toggle count). That is correct, not a
+    bug -- do not "fix" stage 1 to look at something else for L5, and do not
+    be surprised that L5 ties resolve on toggle count (or, rarely,
+    lexicographic order) alone.
     """
     if level not in ('L1', 'L2', 'L3', 'L4', 'L5'):
         raise ValueError(
@@ -223,7 +335,10 @@ def select_best(rows, level, min_trades=20):
         finite_pooled = {k: v for k, v in pooled.items() if math.isfinite(v[0])}
         if not finite_pooled:
             continue
-        best_config_key = max(finite_pooled, key=lambda k: finite_pooled[k][0])
+        best_pf = max(pf for pf, _total_trades in finite_pooled.values())
+        tied_config_keys = [k for k, (pf, _total_trades) in finite_pooled.items() if pf == best_pf]
+        best_config_key = (_break_tie(tied_config_keys, by_config) if len(tied_config_keys) > 1
+                            else tied_config_keys[0])
         best_pf, best_total_trades = finite_pooled[best_config_key]
 
         winner = dict(zip(_CONFIG_FIELDS, best_config_key))

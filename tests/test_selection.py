@@ -339,6 +339,112 @@ def test_pooled_gross_loss_of_zero_never_wins_a_scope_with_a_real_alternative():
     assert best['BTCUSDT:1d']['entry_toggles'] == 'E,M'
 
 
+def test_tie_break_series_count_outranks_entry_toggle_count():
+    """
+    Cascade stage 1 (see select_best's TIE-BREAK CASCADE docstring), and
+    decisive against stage 2 as well: the 2-series config ('E,M,R', 3
+    toggles) and the 1-series config ('E', 1 toggle) pool to the EXACT same
+    profit_factor (1.5) and the exact same total_trades (100). If
+    entry-toggle count were checked first, 'E' (fewer toggles) would win; the
+    documented cascade checks series_count first, so 'E,M,R' (more series)
+    must win instead, even though it carries more toggles.
+    """
+    rows = [
+        _row(symbol='AAA', interval='1d', toggles='E,M,R', pf=1.5, trades=50,
+             gross_profit=150, gross_loss=100),
+        _row(symbol='BBB', interval='1d', toggles='E,M,R', pf=1.5, trades=50,
+             gross_profit=150, gross_loss=100),
+        _row(symbol='CCC', interval='1d', toggles='E', pf=1.5, trades=100,
+             gross_profit=300, gross_loss=200),
+    ]
+    best = select_best(rows, 'L1')
+    assert best['*']['entry_toggles'] == 'E,M,R'
+    assert best['*']['series_count'] == 2
+    assert best['*']['profit_factor'] == pytest.approx(1.5)
+
+
+def test_tie_break_prefers_fewer_entry_toggles_when_series_count_ties():
+    """
+    Cascade stage 2: with series_count tied at 2 for both configs (each
+    backed by the same two series, AAA and BBB), the config with FEWER entry
+    toggles wins. 'E' (1 toggle) and 'E,M,R' (3 toggles) each pool the exact
+    same profit_factor (1.5) from AAA + BBB.
+    """
+    rows = [
+        _row(symbol='AAA', interval='1d', cluster='majors', toggles='E', pf=1.5,
+             trades=50, gross_profit=150, gross_loss=100),
+        _row(symbol='BBB', interval='1d', cluster='majors', toggles='E', pf=1.5,
+             trades=50, gross_profit=150, gross_loss=100),
+        _row(symbol='AAA', interval='1d', cluster='majors', toggles='E,M,R', pf=1.5,
+             trades=50, gross_profit=150, gross_loss=100),
+        _row(symbol='BBB', interval='1d', cluster='majors', toggles='E,M,R', pf=1.5,
+             trades=50, gross_profit=150, gross_loss=100),
+    ]
+    best = select_best(rows, 'L4')
+    assert best['majors']['entry_toggles'] == 'E'
+    assert best['majors']['series_count'] == 2
+
+
+def test_tie_break_falls_back_to_lexicographic_order_as_the_last_resort():
+    """
+    Cascade stage 3: with profit_factor, series_count (1 each -- a single
+    series, AAA) AND entry-toggle count (1 each -- 'E' and 'M') all tied, the
+    final tie-break is ascending lexicographic order on (stop_strategy,
+    filter_mode, filter_threshold, entry_toggles), taking the first. Config
+    'ATR_OFFSET' sorts before 'RECENT_SWING', so it must win even though
+    nothing about its profit_factor, series_count or toggle count favoured it.
+    """
+    rows = [
+        _row(symbol='AAA', interval='1d', stop='RECENT_SWING', toggles='E', pf=1.5,
+             trades=50, gross_profit=150, gross_loss=100),
+        _row(symbol='AAA', interval='1d', stop='ATR_OFFSET', toggles='M', pf=1.5,
+             trades=50, gross_profit=150, gross_loss=100),
+    ]
+    best = select_best(rows, 'L1')
+    assert best['*']['stop_strategy'] == 'ATR_OFFSET'
+    assert best['*']['entry_toggles'] == 'M'
+
+
+def test_l5_series_count_is_always_one_so_ties_fall_through_to_toggle_count():
+    """
+    L5's own scope is a single symbol:interval series (see select_best's
+    TIE-BREAK CASCADE docstring), so series_count is always 1 for every
+    config there -- cascade stage 1 can never distinguish anything at L5, and
+    every L5 tie must fall straight through to stage 2 (toggle count). Pinned
+    here so stage 1 is never "fixed" to look at something else for L5: 'E'
+    (1 toggle) must beat 'E,M,R' (3 toggles) on a tied profit_factor, and the
+    winner's series_count must still read 1, not some other number.
+    """
+    rows = [
+        _row(toggles='E,M,R', pf=1.5, trades=50, gross_profit=150, gross_loss=100),
+        _row(toggles='E', pf=1.5, trades=50, gross_profit=150, gross_loss=100),
+    ]
+    best = select_best(rows, 'L5')
+    assert best['BTCUSDT:1d']['entry_toggles'] == 'E'
+    assert best['BTCUSDT:1d']['series_count'] == 1
+
+
+def test_tie_break_never_overrides_a_genuinely_higher_profit_factor():
+    """
+    The cascade only ever resolves EXACT pooled-PF ties -- it must never let
+    a config with more series or fewer toggles beat a config that simply
+    pooled a higher profit_factor. 'E' pools a lower PF from more series and
+    fewer toggles; 'E,M,R' pools a strictly higher PF from one series and
+    more toggles. 'E,M,R' must still win: the cascade never even activates
+    when there is a real, undisputed winner on profit_factor alone.
+    """
+    rows = [
+        _row(symbol='AAA', interval='1d', toggles='E', pf=1.2, trades=50,
+             gross_profit=120, gross_loss=100),
+        _row(symbol='BBB', interval='1d', toggles='E', pf=1.2, trades=50,
+             gross_profit=120, gross_loss=100),
+        _row(symbol='AAA', interval='1d', toggles='E,M,R', pf=2.0, trades=50,
+             gross_profit=200, gross_loss=100),
+    ]
+    best = select_best(rows, 'L1')
+    assert best['*']['entry_toggles'] == 'E,M,R'
+
+
 def test_per_row_infinite_pf_is_excluded_before_pooling_in_a_multi_series_scope():
     """
     The per-row isfinite guard (guard 6 in _survives_guards) and the pooled
