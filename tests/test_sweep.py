@@ -22,6 +22,7 @@ from datetime import datetime
 import pytest
 
 from ema_wave.sweep import sweep_one
+from registry import Listing
 from tests.conftest import COST_LISTING, NO_COST_LISTING
 
 SPLIT = datetime(2025, 3, 28)
@@ -102,6 +103,40 @@ def test_signals_count_is_signals_not_trades(paths):
     assert all(r['signals'] == 2 for r in full)
 
 
+def test_signals_count_is_scoped_to_its_own_window(tmp_path):
+    """
+    Task 11 IMPORTANT finding: before this fix, every window row (train/test/
+    full alike) was stamped with len(signals) -- the export's WHOLE signal
+    count -- so a thin test window read as if it had the same sample size as
+    train and full. A live example the brief cites: BTCUSDT 1d, ADX,
+    'E,M,R' showed signals=56 on ALL THREE windows even though only 6 trades
+    ever happened in 'test'.
+
+    This fixture's two signals straddle SPLIT (2025-03-28) on purpose --
+    2024-01-02 is train, 2025-06-01 is test -- so a correct fix must produce
+    three DIFFERENT counts. The `paths` fixture above can't exercise this: both
+    of its signals fall before SPLIT, so train/test/full would agree (2, 0, 2)
+    even under the old, unscoped code as long as 'test' happens to be empty --
+    that's exactly why a *disagreeing* case is the one that proves the fix
+    (see test_signals_count_is_signals_not_trades above, which only pins the
+    'full' window and would pass unchanged either way).
+    """
+    s = tmp_path / 'signals.csv'
+    s.write_text(SIG_HEADER
+                 + '2024-01-02 00:00:00+00,BUY,EMA21_CONFLUENCE,100.0,ATR_OFFSET,5.0,95.0,95.0,92.0,97.0\n'
+                 + '2025-06-01 00:00:00+00,SELL,RIBBON_MIDPOINT,104.0,ATR_OFFSET,5.0,109.0,109.0,112.0,106.0\n')
+    c = tmp_path / 'candles.csv'
+    rows = ''.join(f'2024-01-{d:02d} 00:00:00+00,100,106,94,102\n' for d in range(1, 12))
+    c.write_text(CDL_HEADER + rows)
+
+    rows = sweep_one(str(s), str(c), symbol='TEST', interval='1d',
+                      listing=NO_COST_LISTING, split_date=SPLIT, tier='C')
+    agg = [r for r in rows if r['signal_type'] is None
+           and r['variant'] == 'V1-SL' and r['stop_strategy'] == 'ATR_OFFSET']
+    by_window = {r['eval_window']: r['signals'] for r in agg}
+    assert by_window == {'train': 1, 'test': 1, 'full': 2}
+
+
 def test_capital_eligible_is_false_at_4h(paths):
     rows = sweep_one(*paths, symbol='TEST', interval='4h',
                       listing=NO_COST_LISTING, split_date=SPLIT, tier='A')
@@ -143,6 +178,40 @@ def test_tier_is_carried_onto_every_row(paths):
     rows = sweep_one(*paths, symbol='TEST', interval='1d',
                       listing=NO_COST_LISTING, split_date=SPLIT, tier='B')
     assert all(r['tier'] == 'B' for r in rows)
+
+
+# ── data_source follows listing.venue, not listing.costs_modelled (m-2) ────
+
+def test_data_source_follows_listing_venue_not_costs_modelled(paths):
+    """
+    Task 11 minor m-2: _row used to compute 'data_source' from
+    listing.costs_modelled ('venue' if True else 'proxy') -- a rule that only
+    ever agreed with registry.data_source_for_venue(listing.venue) because
+    registry.lookup() hard-wires costs_modelled consistently with venue on
+    both of its branches. NO_COST_LISTING is exactly the combination real
+    lookup() output can never produce (venue='binance' but
+    costs_modelled=False) -- a synthetic fixture other tests in this file use
+    to exercise "costs not modelled" without caring about venue. Under the
+    OLD rule this listing's rows would read data_source='proxy'; under the
+    FIX (registry.data_source_for_venue('binance')) they must read 'venue',
+    proving _row now asks registry's single source of truth rather than
+    re-deriving its own answer from costs_modelled.
+    """
+    assert NO_COST_LISTING.venue == 'binance' and NO_COST_LISTING.costs_modelled is False
+    rows = sweep_one(*paths, symbol='TEST', interval='1d',
+                      listing=NO_COST_LISTING, split_date=SPLIT, tier='C')
+    assert all(r['data_source'] == 'venue' for r in rows)
+
+
+def test_data_source_is_proxy_for_a_yahoo_listing(paths):
+    yahoo_listing = Listing(
+        underlying='TEST', venue='yahoo', wire_symbol='TEST', family='equity',
+        cluster_id=None, fee_bps=0.0, funding_apr=0.0, funding_sd=0.0,
+        is_primary=True, costs_modelled=False,
+    )
+    rows = sweep_one(*paths, symbol='TEST', interval='1d',
+                      listing=yahoo_listing, split_date=SPLIT, tier='B')
+    assert all(r['data_source'] == 'proxy' for r in rows)
 
 
 def test_empty_window_row_carries_none_metrics_not_a_zero_dict(paths):

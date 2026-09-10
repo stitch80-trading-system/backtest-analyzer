@@ -181,6 +181,35 @@ def test_unrecognised_data_source_raises_unknown_listing():
         lookup('BTCUSDT', 'not-a-real-data-source')
 
 
+# ── data_source_for_venue (task-11-brief.md m-2: the single source of ─────
+# ── truth for 'venue' vs 'proxy', shared by run_sweep.py and sweep._row) ──
+
+def test_data_source_for_venue_yahoo_is_proxy():
+    assert registry.data_source_for_venue('yahoo') == 'proxy'
+
+
+def test_data_source_for_venue_binance_and_hyperliquid_are_venue():
+    assert registry.data_source_for_venue('binance') == 'venue'
+    assert registry.data_source_for_venue('hyperliquid') == 'venue'
+
+
+def test_data_source_for_venue_matches_lookups_own_costs_modelled_split():
+    """
+    lookup()'s two branches hard-wire costs_modelled consistently with this
+    function's rule (True for 'venue', False for 'proxy') -- pinned here so a
+    future change to lookup() that broke that agreement would fail a test
+    right next to the rule it depends on, not just silently desync (the
+    exact trap m-2 exists to remove one layer up, in run_sweep.py/sweep.py).
+    """
+    venue_listing = lookup('BTCUSDT', 'venue')
+    assert registry.data_source_for_venue(venue_listing.venue) == 'venue'
+    assert venue_listing.costs_modelled is True
+
+    proxy_listing = lookup('GOLD', 'proxy')
+    assert registry.data_source_for_venue(proxy_listing.venue) == 'proxy'
+    assert proxy_listing.costs_modelled is False
+
+
 def test_missing_csv_raises_with_resolved_path_in_message(monkeypatch):
     missing_path = '/definitely/does/not/exist/universe-2026-09-02.csv'
     monkeypatch.setenv('TRADING_REGISTRY_CSV', missing_path)

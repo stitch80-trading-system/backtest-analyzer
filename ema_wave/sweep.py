@@ -30,8 +30,9 @@ listing can be Tier A at 4h and Tier C at 1d, per registry_publish.py's
 docstring), so the caller (run_sweep.py) resolves it from `active_universe`
 and passes it in here, once per series.
 """
+import registry
 from analyze import (VARIANTS, load_candles, load_signals,
-                      run_multi_position, run_single_position)
+                     run_multi_position, run_single_position)
 from windows import attribute_by_signal_type, window_stats
 
 # The engine writes all three initial stop prices on every signal bar (see
@@ -67,11 +68,25 @@ def sweep_one(signals_path, candles_path, symbol, interval, listing, split_date,
 
     for stop_name, column in STOP_STRATEGIES.items():
         signals = load_signals(signals_path, stop_column=column)
+        # Per-window signal counts (task-11-brief.md IMPORTANT). Before this
+        # fix every window row below was stamped with the export's WHOLE
+        # signal count (len(signals)), train/test/full alike -- so a thin
+        # test window (a real example: 56 signals, 6 trades) read as if it
+        # had the same 56 signals train and full both did. Mirrors
+        # windows.split_trades' own boundary exactly (test closed on
+        # `time >= split_date`, train its complement) so a signal is never
+        # double-counted or dropped between the two, and 'full' stays the
+        # plain total.
+        signal_counts = {
+            'train': sum(1 for x in signals if x['time'] < split_date),
+            'test': sum(1 for x in signals if x['time'] >= split_date),
+            'full': len(signals),
+        }
         for vname, cfg in VARIANTS.items():
             runner = run_multi_position if cfg['multi'] else run_single_position
             trades, _skipped = runner(signals, candles, candle_time_idx,
-                                       use_sl=cfg['use_sl'], be_at_r=cfg['be_at_r'],
-                                       listing=listing, interval=interval)
+                                      use_sl=cfg['use_sl'], be_at_r=cfg['be_at_r'],
+                                      listing=listing, interval=interval)
             stats = window_stats(trades, split_date, vname, listing.costs_modelled)
 
             # Every window gets a row, even when that window has zero trades
@@ -88,16 +103,16 @@ def sweep_one(signals_path, candles_path, symbol, interval, listing, split_date,
             # recording "no data" rather than inventing a value.
             for window, s in stats.items():
                 rows.append(_row(symbol, interval, vname, stop_name, window,
-                                  None, len(signals), s, listing, tier))
+                                 None, signal_counts[window], s, listing, tier))
 
             # Attribution only at 'full'. Splitting it by window as well would
             # multiply the table for a secondary question, and thin per-type,
             # per-window cells carry no information anyway.
             for stype, s in attribute_by_signal_type(trades,
-                                                       listing.costs_modelled).items():
+                                                     listing.costs_modelled).items():
                 n = sum(1 for x in signals if x['signal_type'] == stype)
                 rows.append(_row(symbol, interval, vname, stop_name, 'full',
-                                  stype, n, s, listing, tier))
+                                 stype, n, s, listing, tier))
     return rows
 
 
@@ -127,7 +142,12 @@ def _row(symbol, interval, variant, stop_strategy, window, signal_type,
         'signals': signals,
         'metrics': stats,
         'tier': tier,
-        'data_source': 'venue' if listing.costs_modelled else 'proxy',
+        # registry.data_source_for_venue is the one place this rule is
+        # written (task-11-brief.md m-2) -- derived from listing.venue, not
+        # listing.costs_modelled, so this can never independently drift from
+        # run_sweep.py's own data_source_for_venue (a thin re-export of the
+        # same function).
+        'data_source': registry.data_source_for_venue(listing.venue),
         'may_gate_capital': may_gate_capital,
         'capital_eligible': capital_eligible,
         'costs_modelled': listing.costs_modelled,
