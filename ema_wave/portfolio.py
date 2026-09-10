@@ -21,10 +21,10 @@ Scope this module deliberately does NOT cover:
     variant — V5/V6 are research variants that may never gate capital on any tier,
     so a portfolio engine has no obligation to reproduce their accumulation
     behaviour. `run_portfolio` therefore RAISES MultiPositionVariantNotAllowed if
-    `variant_cfg['multi']` is truthy (task-5-6-findings-r1.md A1) rather than
-    silently running a plausible-looking but not-actually-V5/V6 result — `multi`
-    IS read, only to refuse it. Only `use_sl` and `be_at_r` — the same two knobs
-    run_single_position takes — drive the simulation itself.
+    any series' resolved config has `multi` truthy (task-5-6-findings-r1.md A1)
+    rather than silently running a plausible-looking but not-actually-V5/V6 result
+    — `multi` IS read, only to refuse it. Only `use_sl` and `be_at_r` — the same
+    two knobs run_single_position takes — drive the simulation itself.
   - Data guards (G1/G2/G3, dataguards.py). `SeriesInput.candles` is assumed
     ALREADY guarded (positivity-checked, gap-segmented, OHLC-repaired) by the
     caller — this module is pure accounting over whatever bars it's given, the
@@ -422,6 +422,25 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
                 f"V4-BE2R may run through here."
             )
 
+        # admission-findings-r1.md LOW: 'stop-distance' ranks candidates by
+        # abs(entry - sl_price) / entry, but a use_sl=False variant (V2-NoSL)
+        # never sizes or exits on that quantity at all — calc_position_size falls
+        # back to a flat FALLBACK_SL_PCT of entry, ignoring sl_price entirely, for
+        # EVERY candidate, uniformly. Checked here (not inside admission.py's
+        # _stop_distance) because run_portfolio is the only place that knows both
+        # admission_order and variant_cfg['use_sl'] at once — same up-front,
+        # before-any-bar-is-walked treatment as the multi-position guard above.
+        # Checked against EVERY series' OWN resolved config (task 10), not only the
+        # `variant_cfg` fallback, so a per-symbol override cannot smuggle a no-stop
+        # variant past this guard when using stop-distance ordering.
+        if admission_order == 'stop-distance' and not cfg['use_sl']:
+            raise admission.StopDistanceRequiresStopLoss(
+                f"{si.symbol}: admission_order='stop-distance' ranks candidates by their stop "
+                f"distance, but resolved config (label={cfg.get('label')!r}) has use_sl=False — "
+                f"calc_position_size ignores sl_price entirely for a no-stop variant, so ranking by "
+                f"it would silently order candidates by a quantity this run never actually trades on."
+            )
+
     # Checked up front too, same as the three raises above (EXECUTION_MODEL.md
     # §5): an unrecognised admission_order must fail before any bar is walked,
     # not silently fall back to 'alphabetical' — admission.order_candidates
@@ -433,22 +452,6 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
         raise admission.UnknownAdmissionOrder(
             f'{admission_order!r} is not a known admission-order strategy — choose one of: '
             f'{", ".join(sorted(admission.STRATEGIES))}.'
-        )
-
-    # admission-findings-r1.md LOW: 'stop-distance' ranks candidates by
-    # abs(entry - sl_price) / entry, but a use_sl=False variant (V2-NoSL)
-    # never sizes or exits on that quantity at all — calc_position_size falls
-    # back to a flat FALLBACK_SL_PCT of entry, ignoring sl_price entirely, for
-    # EVERY candidate, uniformly. Checked here (not inside admission.py's
-    # _stop_distance) because run_portfolio is the only place that knows both
-    # admission_order and variant_cfg['use_sl'] at once — same up-front,
-    # before-any-bar-is-walked treatment as the four checks above.
-    if admission_order == 'stop-distance' and not variant_cfg['use_sl']:
-        raise admission.StopDistanceRequiresStopLoss(
-            f"admission_order='stop-distance' ranks candidates by their stop distance, but "
-            f"variant_cfg (label={variant_cfg.get('label')!r}) has use_sl=False — "
-            f"calc_position_size ignores sl_price entirely for a no-stop variant, so ranking by "
-            f"it would silently order candidates by a quantity this run never actually trades on."
         )
 
     candles_of = {si.symbol: si.candles for si in series_inputs}

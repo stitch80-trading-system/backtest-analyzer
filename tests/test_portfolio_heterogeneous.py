@@ -118,3 +118,48 @@ def test_multi_position_variant_still_refused_per_symbol():
     with pytest.raises(MultiPositionVariantNotAllowed):
         run_portfolio([_series('AAA')], VARIANTS['V1-SL'], caps=Caps(),
                       variant_by_symbol={'AAA': VARIANTS['V5-Multi']})
+
+
+def test_stop_distance_guard_checks_every_resolved_config():
+    """
+    admission_order='stop-distance' ranks candidates by stop distance, which
+    requires every symbol's resolved config to have use_sl=True. A per-symbol map
+    that gives one symbol a use_sl=False variant (V2-NoSL) while the fallback
+    variant_cfg has use_sl=True must raise StopDistanceRequiresStopLoss,
+    naming the offending symbol, because that symbol's candidates would otherwise
+    be ranked by a quantity its own config never trades on.
+
+    This tests the fix to the guard itself — it was previously only checking the
+    fallback variant_cfg, mirroring a similar omission on the multi-position guard
+    that was fixed earlier.
+    """
+    from admission import StopDistanceRequiresStopLoss
+
+    # AAA has a per-symbol override to V2-NoSL (use_sl=False)
+    # variant_cfg is V1-SL (use_sl=True)
+    # admission_order='stop-distance' requires all configs to have use_sl=True
+    with pytest.raises(StopDistanceRequiresStopLoss) as exc_info:
+        run_portfolio([_series('AAA'), _series('BBB')], VARIANTS['V1-SL'],
+                      caps=Caps(), admission_order='stop-distance',
+                      variant_by_symbol={'AAA': VARIANTS['V2-NoSL']})
+
+    # The exception message should name the offending symbol
+    assert 'AAA' in str(exc_info.value), (
+        'Exception should name the symbol whose resolved config has use_sl=False'
+    )
+
+
+def test_stop_distance_guard_still_refuses_fallback_only_case():
+    """
+    Confirm the stop-distance guard still fires for the original (non-per-symbol)
+    case: variant_cfg=V2-NoSL (use_sl=False) with admission_order='stop-distance'
+    and no per-symbol map. This ensures the fix did not narrow the guard while
+    widening it.
+    """
+    from admission import StopDistanceRequiresStopLoss
+
+    # No per-symbol map; variant_cfg is V2-NoSL (use_sl=False)
+    # admission_order='stop-distance' should still raise
+    with pytest.raises(StopDistanceRequiresStopLoss):
+        run_portfolio([_series('AAA')], VARIANTS['V2-NoSL'],
+                      caps=Caps(), admission_order='stop-distance')
