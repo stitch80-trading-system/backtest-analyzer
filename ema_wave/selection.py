@@ -387,7 +387,7 @@ def _break_tie(tied_config_keys, by_config):
     return tied[0]
 
 
-def select_best(rows, level, min_trades=20,
+def select_best(rows, level, min_trades=20, *,
                 max_series_share=MAX_SERIES_GROSS_PROFIT_SHARE,
                 on_breach=CONCENTRATION_ON_BREACH):
     """

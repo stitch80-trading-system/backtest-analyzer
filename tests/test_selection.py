@@ -717,3 +717,18 @@ def test_winner_figures_are_bit_identical_to_pool_with_a_repeated_series_key():
     expected_pf, expected_trades = _pool(rows)
     assert winner['profit_factor'] == expected_pf
     assert winner['total_trades'] == expected_trades
+
+
+def test_concentration_parameters_are_keyword_only():
+    """
+    min_trades must stay select_best's ONLY positional default. A caller in
+    the devops repository proves it passes min_trades explicitly by patching
+    select_best.__defaults__ to a 1-tuple; a second positional default would
+    turn that patch into "max_series_share is required" and break it. Keyword-
+    only also means no caller can pass a threshold by position and have it
+    read as something else.
+    """
+    assert select_best.__defaults__ == (20,)
+    assert set(select_best.__kwdefaults__) == {'max_series_share', 'on_breach'}
+    with pytest.raises(TypeError):
+        select_best([], 'L1', 20, 0.2)
