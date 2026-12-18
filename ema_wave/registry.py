@@ -133,6 +133,26 @@ def _row_to_listing(row) -> Listing:
     )
 
 
+def data_source_for_venue(venue: str) -> str:
+    """
+    'proxy' for yahoo (Tier B/C stand-ins carrying no real costs), 'venue'
+    otherwise (binance/hyperliquid) -- the single source of truth for this
+    classification (task-11-brief.md m-2).
+
+    Before this function existed, the same rule was written independently in
+    two places: devops/scripts/run_sweep.py's own data_source_for_venue(venue)
+    (now a thin re-export of this one) and ema_wave.sweep._row's `'venue' if
+    listing.costs_modelled else 'proxy'`. They only ever agreed because
+    lookup()'s two branches below hard-wire costs_modelled consistently with
+    this exact rule (True for 'venue', False for 'proxy') -- a coincidence of
+    implementation, not a guarantee, that a third venue class (costs_modelled
+    True for some non-yahoo proxy, say) could silently break. Passing one
+    derivation through both call sites removes that trap instead of relying
+    on lookup() to keep two separately-written rules honest.
+    """
+    return 'proxy' if venue == 'yahoo' else 'venue'
+
+
 def lookup(symbol: str, data_source: str) -> Listing:
     """
     Resolve (symbol, data_source) to a Listing (EXECUTION_MODEL.md §3, task-4-brief.md

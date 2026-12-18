@@ -21,10 +21,10 @@ Scope this module deliberately does NOT cover:
     variant — V5/V6 are research variants that may never gate capital on any tier,
     so a portfolio engine has no obligation to reproduce their accumulation
     behaviour. `run_portfolio` therefore RAISES MultiPositionVariantNotAllowed if
-    `variant_cfg['multi']` is truthy (task-5-6-findings-r1.md A1) rather than
-    silently running a plausible-looking but not-actually-V5/V6 result — `multi`
-    IS read, only to refuse it. Only `use_sl` and `be_at_r` — the same two knobs
-    run_single_position takes — drive the simulation itself.
+    any series' resolved config has `multi` truthy (task-5-6-findings-r1.md A1)
+    rather than silently running a plausible-looking but not-actually-V5/V6 result
+    — `multi` IS read, only to refuse it. Only `use_sl` and `be_at_r` — the same
+    two knobs run_single_position takes — drive the simulation itself.
   - Data guards (G1/G2/G3, dataguards.py). `SeriesInput.candles` is assumed
     ALREADY guarded (positivity-checked, gap-segmented, OHLC-repaired) by the
     caller — this module is pure accounting over whatever bars it's given, the
@@ -121,13 +121,15 @@ class ProxySeriesNotAllowed(Exception):
 
 class MultiPositionVariantNotAllowed(Exception):
     """
-    Raised by run_portfolio when variant_cfg['multi'] is truthy (task-5-6-
-    findings-r1.md A1). This module holds at most one open position per series
-    (module docstring) and cannot honestly reproduce V5-Multi/V6-MBE1R's same-
-    underlying accumulation — running one through here anyway would silently
-    return a plausible-looking result that is not actually that variant. Only
-    single-position variants (V1-SL, V2-NoSL, V3-BE1R, V4-BE2R) may run through
-    the portfolio simulator.
+    Raised by run_portfolio when a series' own resolved config has `multi` truthy
+    (task-5-6-findings-r1.md A1) — the `variant_cfg` fallback for a symbol absent
+    from `variant_by_symbol`, or that symbol's own entry in the map (task 10). This
+    module holds at most one open position per series (module docstring) and cannot
+    honestly reproduce V5-Multi/V6-MBE1R's same-underlying accumulation — running
+    one through here anyway would silently return a plausible-looking result that is
+    not actually that variant. Only single-position variants (V1-SL, V2-NoSL,
+    V3-BE1R, V4-BE2R) may run through the portfolio simulator — a per-symbol map
+    cannot smuggle a multi-position variant past this guard either.
     """
 
 
@@ -255,12 +257,26 @@ def _close_status(event_reason, pos, new_side):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alphabetical',
-                   admission_seed=0):
+                   admission_seed=0, variant_by_symbol=None):
     """
     Run every series in `series_inputs` against ONE shared equity (EXECUTION_MODEL.md
     §5). `variant_cfg` is a VARIANTS[name]-shaped dict: `use_sl` and `be_at_r` drive
     the simulation; `multi` is read only to raise if it's truthy (see the module
     docstring's scope note and A1 below).
+
+    `variant_by_symbol` (task 10), if given, maps symbol -> variant config: each
+    series is simulated under its OWN resolved config, `variant_by_symbol.get(symbol,
+    variant_cfg)`, rather than the one `variant_cfg` every series used to share. This
+    mirrors the engine's own resolution order — AppConfig.emaWaveConfigFor:
+    emaWaveOverrides["$symbol:$interval"] ?: emaWaveOverrides[interval] ?: emaWave —
+    so a portfolio where each instrument runs its own configuration is representable
+    at all; without it, this simulator could only express a homogeneous portfolio,
+    which is not the deployable system. A symbol absent from the map falls back to
+    `variant_cfg`, so the default (`variant_by_symbol=None`) resolves every symbol to
+    `variant_cfg` exactly as before — every existing caller, none of which pass this
+    parameter, is unaffected. The MultiPositionVariantNotAllowed guard below is
+    checked against every series' OWN resolved config, not only the `variant_cfg`
+    fallback, so the map cannot smuggle a multi-position variant past it.
 
     `admission_order` picks WHICH of admission.STRATEGIES same-bar candidates are
     ranked by when a cap binds — 'alphabetical' (today's pre-existing (cluster_id,
@@ -278,7 +294,8 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
 
     Raises MixedIntervals if series_inputs do not all share one `interval`,
     ProxySeriesNotAllowed if any listing has costs_modelled=False or cluster_id=None,
-    MultiPositionVariantNotAllowed if variant_cfg['multi'] is truthy,
+    MultiPositionVariantNotAllowed if any series' own resolved config
+    (variant_by_symbol.get(symbol, variant_cfg)) has `multi` truthy,
     admission.UnknownAdmissionOrder if `admission_order` is not one of
     admission.STRATEGIES, and admission.StopDistanceRequiresStopLoss if
     `admission_order='stop-distance'` is combined with a variant whose
@@ -380,16 +397,49 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
             f'(EXECUTION_MODEL.md §5). Run one interval at a time.'
         )
 
+    # task 10: resolves `symbol`'s own variant config — `variant_by_symbol[symbol]`
+    # if present, else the `variant_cfg` fallback — mirroring AppConfig.
+    # emaWaveConfigFor's own per-symbol:interval resolution order (this function's
+    # docstring). Defined once, here, and reused both by the up-front multi-position
+    # guard immediately below and by the admission loop further down (candidates are
+    # keyed by symbol there too, not by SeriesInput).
+    def _cfg_for(symbol):
+        return (variant_by_symbol or {}).get(symbol, variant_cfg)
+
     # A1 (task-5-6-findings-r1.md): a multi-position variant cannot be honestly
     # reproduced by a simulator that holds at most one open position per series
     # (module docstring) — raise rather than silently returning a plausible
-    # result that is not actually V5-Multi/V6-MBE1R.
-    if variant_cfg['multi']:
-        raise MultiPositionVariantNotAllowed(
-            f"variant_cfg (label={variant_cfg.get('label')!r}) has multi=True — run_portfolio holds "
-            f"at most one open position per series and cannot reproduce same-underlying accumulation "
-            f"(EXECUTION_MODEL.md §0). Only V1-SL/V2-NoSL/V3-BE1R/V4-BE2R may run through here."
-        )
+    # result that is not actually V5-Multi/V6-MBE1R. Checked against EVERY series'
+    # OWN resolved config (task 10), not only the `variant_cfg` fallback, so a
+    # per-symbol override cannot smuggle a multi-position variant past this guard.
+    for si in series_inputs:
+        cfg = _cfg_for(si.symbol)
+        if cfg['multi']:
+            raise MultiPositionVariantNotAllowed(
+                f"{si.symbol}: resolved config (label={cfg.get('label')!r}) has multi=True — "
+                f"run_portfolio holds at most one open position per series and cannot reproduce "
+                f"same-underlying accumulation (EXECUTION_MODEL.md §0). Only V1-SL/V2-NoSL/V3-BE1R/"
+                f"V4-BE2R may run through here."
+            )
+
+        # admission-findings-r1.md LOW: 'stop-distance' ranks candidates by
+        # abs(entry - sl_price) / entry, but a use_sl=False variant (V2-NoSL)
+        # never sizes or exits on that quantity at all — calc_position_size falls
+        # back to a flat FALLBACK_SL_PCT of entry, ignoring sl_price entirely, for
+        # EVERY candidate, uniformly. Checked here (not inside admission.py's
+        # _stop_distance) because run_portfolio is the only place that knows both
+        # admission_order and variant_cfg['use_sl'] at once — same up-front,
+        # before-any-bar-is-walked treatment as the multi-position guard above.
+        # Checked against EVERY series' OWN resolved config (task 10), not only the
+        # `variant_cfg` fallback, so a per-symbol override cannot smuggle a no-stop
+        # variant past this guard when using stop-distance ordering.
+        if admission_order == 'stop-distance' and not cfg['use_sl']:
+            raise admission.StopDistanceRequiresStopLoss(
+                f"{si.symbol}: admission_order='stop-distance' ranks candidates by their stop "
+                f"distance, but resolved config (label={cfg.get('label')!r}) has use_sl=False — "
+                f"calc_position_size ignores sl_price entirely for a no-stop variant, so ranking by "
+                f"it would silently order candidates by a quantity this run never actually trades on."
+            )
 
     # Checked up front too, same as the three raises above (EXECUTION_MODEL.md
     # §5): an unrecognised admission_order must fail before any bar is walked,
@@ -403,29 +453,6 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
             f'{admission_order!r} is not a known admission-order strategy — choose one of: '
             f'{", ".join(sorted(admission.STRATEGIES))}.'
         )
-
-    # admission-findings-r1.md LOW: 'stop-distance' ranks candidates by
-    # abs(entry - sl_price) / entry, but a use_sl=False variant (V2-NoSL)
-    # never sizes or exits on that quantity at all — calc_position_size falls
-    # back to a flat FALLBACK_SL_PCT of entry, ignoring sl_price entirely, for
-    # EVERY candidate, uniformly. Checked here (not inside admission.py's
-    # _stop_distance) because run_portfolio is the only place that knows both
-    # admission_order and variant_cfg['use_sl'] at once — same up-front,
-    # before-any-bar-is-walked treatment as the four checks above.
-    if admission_order == 'stop-distance' and not variant_cfg['use_sl']:
-        raise admission.StopDistanceRequiresStopLoss(
-            f"admission_order='stop-distance' ranks candidates by their stop distance, but "
-            f"variant_cfg (label={variant_cfg.get('label')!r}) has use_sl=False — "
-            f"calc_position_size ignores sl_price entirely for a no-stop variant, so ranking by "
-            f"it would silently order candidates by a quantity this run never actually trades on."
-        )
-
-    # Direct indexing, not .get() (matches analyze.run_variant's cfg['use_sl'] /
-    # cfg['be_at_r']): a variant_cfg missing either key is a caller bug and should
-    # raise loudly, not silently default be_at_r to "no breakeven" — the same
-    # no-silent-defaults reasoning as registry.UnknownListing / costs.UnknownSide.
-    use_sl = variant_cfg['use_sl']
-    be_at_r = variant_cfg['be_at_r']
 
     candles_of = {si.symbol: si.candles for si in series_inputs}
     candle_index_of = {si.symbol: {c['time']: i for i, c in enumerate(si.candles)} for si in series_inputs}
@@ -600,6 +627,18 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
             if cluster_open_count[cluster_id] >= caps.max_positions_per_cluster:
                 rejected_signals.append({'time': t, 'symbol': symbol, 'side': side, 'reason': 'max_positions_per_cluster'})
                 continue
+
+            # Resolved per candidate, not once for the whole run (task 10): a
+            # heterogeneous portfolio needs each symbol's OWN use_sl/be_at_r, not
+            # the whole run's single variant_cfg — see this function's docstring.
+            # Direct indexing, not .get() (matches analyze.run_variant's cfg
+            # ['use_sl'] / cfg['be_at_r']): a resolved config missing either key
+            # is a caller bug and should raise loudly, not silently default
+            # be_at_r to "no breakeven" — the same no-silent-defaults reasoning
+            # as registry.UnknownListing / costs.UnknownSide.
+            cfg = _cfg_for(symbol)
+            use_sl = cfg['use_sl']
+            be_at_r = cfg['be_at_r']
 
             sl_price = sig['sl_price'] if use_sl else None
             pos_size = calc_position_size(equity, entry_price, sl_price, side, use_sl)
