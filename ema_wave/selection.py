@@ -129,6 +129,17 @@ configuration's own `series_count`, a configuration resting on only a few
 series inside a wide scope (the DOGEUSDT case: 9 series in L1) IS rejected
 when one series dominates its profit.
 
+WHAT GUARD 7 DOES NOT SEE. It measures a series' share of gross PROFIT, not
+its share of the EDGE. Six series, one with gross profit 200 against gross
+loss 20 and five at 160 against 160: the first holds exactly 20% of gross
+profit and passes at 0.20, the pooled profit factor is 1.22, and without that
+one series it is 1.00 -- all of the edge is one instrument. The shipped
+baseline's own test figure had this shape (22% ZECUSDT, 1.305 with it, 1.067
+without). `ex_top_profit_factor` is reported on every winner for exactly this
+reason and is NOT used to reject anything: read it next to the share. It also
+counts SERIES, not underlyings -- an instrument listed on two venues (ARB and
+ARBUSDT, say) is two series here, each with its own share.
+
 MAX_SERIES_GROSS_PROFIT_SHARE (0.20) and CONCENTRATION_ON_BREACH ('reject')
 are PROPOSED defaults pending the project owner's confirmation; change them
 at the top of this module and nowhere else.
@@ -288,6 +299,13 @@ def pool_stats(group_rows):
     Row-shaped adapter around `pooled_concentration` for `backtest_result`-shaped
     rows (the same shape `_pool` accepts). Keys each row by
     `f"{row['symbol']}:{row['interval']}"` and adds `total_trades`.
+
+    `profit_factor` here is bit-identical to `_pool(group_rows)[0]` only when
+    no series key repeats within `group_rows` (pooled_concentration sums per
+    series first, which regroups the float additions when one does). It is the
+    same ratio either way, but never compare the two with `==`; select_best
+    takes a winner's published profit_factor/total_trades from `_pool` and
+    only the concentration fields from here.
     """
     contributions = [
         (f"{r['symbol']}:{r['interval']}", r['metrics']['gross_profit'], r['metrics']['gross_loss'])
