@@ -575,7 +575,7 @@ def test_pool_stats_agrees_with_pool_on_profit_factor_and_trades():
     ]
     expected_pf, expected_trades = _pool(rows)
     stats = pool_stats(rows)
-    assert stats['profit_factor'] == pytest.approx(expected_pf)
+    assert stats['profit_factor'] == expected_pf
     assert stats['total_trades'] == expected_trades
     assert stats['max_share_series'] == 'AAA:1d'
 
@@ -693,14 +693,27 @@ def test_scope_is_absent_when_every_config_breaches():
 
 def test_invalid_on_breach_or_threshold_raises():
     rows = [_row()]
-    with pytest.raises(ValueError):
-        select_best(rows, 'L1', on_breach='drop')
-    with pytest.raises(ValueError):
-        select_best(rows, 'L1', max_series_share=0)
-    with pytest.raises(ValueError):
-        select_best(rows, 'L1', max_series_share=1.5)
+    for test_rows in (rows, []):
+        with pytest.raises(ValueError):
+            select_best(test_rows, 'L1', on_breach='drop')
+        with pytest.raises(ValueError):
+            select_best(test_rows, 'L1', max_series_share=0)
+        with pytest.raises(ValueError):
+            select_best(test_rows, 'L1', max_series_share=1.5)
 
 
 def test_guard_default_constants_are_the_proposed_ones():
     assert MAX_SERIES_GROSS_PROFIT_SHARE == 0.20
     assert CONCENTRATION_ON_BREACH == 'reject'
+
+
+def test_winner_figures_are_bit_identical_to_pool_with_a_repeated_series_key():
+    rows = [
+        _row(symbol='BTCUSDT', trades=30, gross_profit=0.1, gross_loss=0.3, pf=0.1 / 0.3),
+        _row(symbol='BTCUSDT', trades=30, gross_profit=0.2, gross_loss=0.1, pf=2.0),
+        _row(symbol='BTCUSDT', trades=30, gross_profit=0.3, gross_loss=0.2, pf=1.5),
+    ]
+    winner = select_best(rows, 'L5', max_series_share=None)['BTCUSDT:1d']
+    expected_pf, expected_trades = _pool(rows)
+    assert winner['profit_factor'] == expected_pf
+    assert winner['total_trades'] == expected_trades

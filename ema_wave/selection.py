@@ -144,7 +144,8 @@ SHIPPED_CONFIG = {
 }
 
 # PROPOSED defaults, pending the project owner's confirmation -- see the module
-# docstring's GUARD 7 section. Change them here and nowhere else.
+# docstring's CONCENTRATION (guard 7) section. Change them here and nowhere
+# else.
 MAX_SERIES_GROSS_PROFIT_SHARE = 0.20
 CONCENTRATION_ON_BREACH = 'reject'
 
@@ -405,7 +406,9 @@ def select_best(rows, level, min_trades=20,
     pooled gross profit (default `MAX_SERIES_GROSS_PROFIT_SHARE`, or `None` to
     disable the guard). `on_breach` must be `'reject'` (drop breaching finite
     configurations before ranking) or `'flag'` (keep all finite configurations
-    and annotate their status).
+    and annotate their status). A row with a negative `gross_profit` or
+    `gross_loss` now raises `ValueError` (via `pooled_concentration`) instead
+    of being summed.
 
     Each winning_config dict carries the five fields that identify a
     configuration (the same keys as SHIPPED_CONFIG, so a winner and the L0
@@ -502,6 +505,7 @@ def select_best(rows, level, min_trades=20,
             config_key = tuple(row[field] for field in _CONFIG_FIELDS)
             by_config.setdefault(config_key, []).append(row)
 
+        pooled = {config_key: _pool(group_rows) for config_key, group_rows in by_config.items()}
         stats_by_config = {
             config_key: pool_stats(group_rows)
             for config_key, group_rows in by_config.items()
@@ -514,41 +518,39 @@ def select_best(rows, level, min_trades=20,
             )
             for config_key, stats in stats_by_config.items()
         }
-        # A pooled gross_loss of exactly 0 makes pool_stats return float('inf')
-        # -- the same hazard guard 6 excludes at the single-cell level,
-        # mirrored here after pooling: drop it before ranking, not after, or an
+        # A pooled gross_loss of exactly 0 makes _pool return float('inf') --
+        # the same hazard guard 6 excludes at the single-cell level, mirrored
+        # here after pooling: drop it before ranking, not after, or an
         # infinite pooled PF wins the scope automatically.
-        finite_configs = {
-            k: stats for k, stats in stats_by_config.items()
-            if math.isfinite(stats['profit_factor'])
-        }
-        if not finite_configs:
+        finite_pooled = {k: v for k, v in pooled.items() if math.isfinite(v[0])}
+        if not finite_pooled:
             continue
 
         if on_breach == 'reject':
-            eligible_configs = {
-                k: stats for k, stats in finite_configs.items()
+            eligible_pooled = {
+                k: v for k, v in finite_pooled.items()
                 if status_by_config[k] != 'breach'
             }
-            rejected_for_concentration = len(finite_configs) - len(eligible_configs)
+            rejected_for_concentration = len(finite_pooled) - len(eligible_pooled)
         else:
-            eligible_configs = finite_configs
+            eligible_pooled = finite_pooled
             rejected_for_concentration = 0
 
-        if not eligible_configs:
+        if not eligible_pooled:
             continue
 
-        best_pf = max(stats['profit_factor'] for stats in eligible_configs.values())
+        best_pf = max(pf for pf, _total_trades in eligible_pooled.values())
         tied_config_keys = [
-            k for k, stats in eligible_configs.items() if stats['profit_factor'] == best_pf
+            k for k, (pf, _total_trades) in eligible_pooled.items() if pf == best_pf
         ]
         best_config_key = (_break_tie(tied_config_keys, by_config) if len(tied_config_keys) > 1
                            else tied_config_keys[0])
-        best_stats = eligible_configs[best_config_key]
+        best_pf, best_total_trades = eligible_pooled[best_config_key]
+        best_stats = stats_by_config[best_config_key]
 
         winner = dict(zip(_CONFIG_FIELDS, best_config_key))
-        winner['profit_factor'] = best_stats['profit_factor']
-        winner['total_trades'] = best_stats['total_trades']
+        winner['profit_factor'] = best_pf
+        winner['total_trades'] = best_total_trades
         winner['series_count'] = len(by_config[best_config_key])
         winner['candidates_considered'] = len(scope_rows)
         winner['max_series_gross_profit_share'] = best_stats['max_series_gross_profit_share']
