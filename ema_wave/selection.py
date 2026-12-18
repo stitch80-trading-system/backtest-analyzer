@@ -141,8 +141,9 @@ counts SERIES, not underlyings -- an instrument listed on two venues (ARB and
 ARBUSDT, say) is two series here, each with its own share.
 
 MAX_SERIES_GROSS_PROFIT_SHARE (0.20) and CONCENTRATION_ON_BREACH ('reject')
-are PROPOSED defaults pending the project owner's confirmation; change them
-at the top of this module and nowhere else.
+were confirmed by the project owner on 2026-12-18; change them at the top of
+this module and nowhere else. 0.20 because it catches all four instances
+above, where 0.25 lets the two 22% ones through.
 """
 import math
 
@@ -154,9 +155,8 @@ SHIPPED_CONFIG = {
     'entry_toggles': 'E,M,R',
 }
 
-# PROPOSED defaults, pending the project owner's confirmation -- see the module
-# docstring's CONCENTRATION (guard 7) section. Change them here and nowhere
-# else.
+# Confirmed by the project owner on 2026-12-18 -- see the module docstring's
+# CONCENTRATION (guard 7) section. Change them here and nowhere else.
 MAX_SERIES_GROSS_PROFIT_SHARE = 0.20
 CONCENTRATION_ON_BREACH = 'reject'
 

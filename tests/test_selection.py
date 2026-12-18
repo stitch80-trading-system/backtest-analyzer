@@ -702,7 +702,7 @@ def test_invalid_on_breach_or_threshold_raises():
             select_best(test_rows, 'L1', max_series_share=1.5)
 
 
-def test_guard_default_constants_are_the_proposed_ones():
+def test_guard_default_constants_are_the_confirmed_ones():
     assert MAX_SERIES_GROSS_PROFIT_SHARE == 0.20
     assert CONCENTRATION_ON_BREACH == 'reject'
 
