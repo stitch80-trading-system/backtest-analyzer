@@ -7,7 +7,17 @@ trades, so a 3-trade all-winners cell would beat every genuinely good config.
 """
 import pytest
 
-from ema_wave.selection import SHIPPED_CONFIG, select_best
+from ema_wave.selection import (
+    CONCENTRATION_ON_BREACH,
+    MAX_SERIES_GROSS_PROFIT_SHARE,
+    SHIPPED_CONFIG,
+    _pool,
+    concentration_status,
+    min_series_for_share,
+    pool_stats,
+    pooled_concentration,
+    select_best,
+)
 
 
 def _row(symbol='BTCUSDT', interval='1d', variant='V1-SL', stop='ATR_OFFSET',
@@ -489,3 +499,208 @@ def test_per_row_infinite_pf_is_excluded_before_pooling_in_a_multi_series_scope(
     ]
     best = select_best(rows, 'L2')
     assert best['1d']['entry_toggles'] == 'E,M'
+
+
+# ---------------------------------------------------------------------------
+# Concentration guard (guard 7)
+# ---------------------------------------------------------------------------
+
+def _concentrated_vs_balanced_rows():
+    """Six-symbol L1 fixture where config 'E' pools ~5.88 but 78% is S1,
+    while config 'E,M' pools 2.0 evenly across all six symbols (1/6 each)."""
+    rows = [
+        _row(symbol='S1', toggles='E', trades=50, gross_profit=780, gross_loss=20, pf=780 / 20),
+    ]
+    for idx in range(2, 7):
+        rows.append(_row(symbol=f'S{idx}', toggles='E', trades=50,
+                         gross_profit=44, gross_loss=30, pf=44 / 30))
+    for idx in range(1, 7):
+        rows.append(_row(symbol=f'S{idx}', toggles='E,M', trades=50,
+                         gross_profit=60, gross_loss=30, pf=2.0))
+    return rows
+
+
+def test_pooled_concentration_reports_share_top_series_and_ex_top_pf():
+    stats = pooled_concentration([('A', 780, 100), ('B', 110, 100), ('C', 110, 100)])
+    assert stats['profit_factor'] == pytest.approx(1000 / 300)
+    assert stats['gross_profit'] == 1000
+    assert stats['gross_loss'] == 300
+    assert stats['series_count'] == 3
+    assert stats['max_series_gross_profit_share'] == pytest.approx(0.78)
+    assert stats['max_share_series'] == 'A'
+    assert stats['ex_top_profit_factor'] == pytest.approx(220 / 200)
+
+
+def test_pooled_concentration_sums_a_repeated_series_key():
+    stats = pooled_concentration([('A', 400, 50), ('A', 380, 50), ('B', 220, 200)])
+    assert stats['series_count'] == 2
+    assert stats['max_series_gross_profit_share'] == pytest.approx(0.78)
+    assert stats['max_share_series'] == 'A'
+
+
+def test_pooled_concentration_zero_gross_profit_has_no_share():
+    stats = pooled_concentration([('A', 0, 10), ('B', 0, 5)])
+    assert stats['profit_factor'] == 0.0
+    assert stats['max_series_gross_profit_share'] is None
+    assert stats['max_share_series'] is None
+    assert stats['ex_top_profit_factor'] is None
+
+
+def test_pooled_concentration_single_series_has_no_ex_top():
+    stats = pooled_concentration([('A', 30, 10)])
+    assert stats['max_series_gross_profit_share'] == pytest.approx(1.0)
+    assert stats['max_share_series'] == 'A'
+    assert stats['ex_top_profit_factor'] is None
+
+
+def test_pooled_concentration_rejects_empty_and_negative_input():
+    with pytest.raises(ValueError):
+        pooled_concentration([])
+    with pytest.raises(ValueError, match='A'):
+        pooled_concentration([('A', -1, 10)])
+    with pytest.raises(ValueError, match='A'):
+        pooled_concentration([('A', 1, -10)])
+
+
+def test_pooled_concentration_tie_on_share_takes_the_smallest_key():
+    stats = pooled_concentration([('B', 50, 10), ('A', 50, 10)])
+    assert stats['max_share_series'] == 'A'
+
+
+def test_pool_stats_agrees_with_pool_on_profit_factor_and_trades():
+    rows = [
+        _row(symbol='AAA', interval='1d', trades=20, gross_profit=500, gross_loss=100, pf=5.0),
+        _row(symbol='BBB', interval='1d', trades=30, gross_profit=200, gross_loss=100, pf=2.0),
+        _row(symbol='CCC', interval='1d', trades=50, gross_profit=100, gross_loss=100, pf=1.0),
+    ]
+    expected_pf, expected_trades = _pool(rows)
+    stats = pool_stats(rows)
+    assert stats['profit_factor'] == pytest.approx(expected_pf)
+    assert stats['total_trades'] == expected_trades
+    assert stats['max_share_series'] == 'AAA:1d'
+
+
+def test_min_series_for_share():
+    assert min_series_for_share(0.2) == 5
+    assert min_series_for_share(0.25) == 4
+    assert min_series_for_share(0.33) == 4
+    assert min_series_for_share(0.5) == 2
+    assert min_series_for_share(1.0) == 1
+    for bad in (0, -0.1, 1.5):
+        with pytest.raises(ValueError):
+            min_series_for_share(bad)
+
+
+def test_concentration_status_covers_all_four_outcomes():
+    assert concentration_status(0.9, 10, None) == 'off'
+    assert concentration_status(1.0, 1, 0.2) == 'not_applicable'
+    assert concentration_status(0.5, 4, 0.2) == 'not_applicable'
+    assert concentration_status(None, 10, 0.2) == 'pass'
+    assert concentration_status(0.2, 5, 0.2) == 'pass'
+    assert concentration_status(0.2000001, 5, 0.2) == 'breach'
+
+
+def test_concentrated_winner_is_rejected_and_the_balanced_config_wins():
+    rows = _concentrated_vs_balanced_rows()
+    winner = select_best(rows, 'L1')['*']
+    assert winner['entry_toggles'] == 'E,M'
+    assert winner['concentration_status'] == 'pass'
+    assert winner['rejected_for_concentration'] == 1
+    assert winner['scope_series_count'] == 6
+    assert winner['profit_factor'] == pytest.approx(2.0)
+
+
+def test_flag_mode_keeps_the_concentrated_winner_and_marks_it():
+    rows = _concentrated_vs_balanced_rows()
+    winner = select_best(rows, 'L1', on_breach='flag')['*']
+    assert winner['entry_toggles'] == 'E'
+    assert winner['concentration_status'] == 'breach'
+    assert winner['max_series_gross_profit_share'] == pytest.approx(0.78)
+    assert winner['max_share_series'] == 'S1:1d'
+    assert winner['ex_top_profit_factor'] == pytest.approx(220 / 150)
+    assert winner['rejected_for_concentration'] == 0
+
+
+def test_guard_off_reproduces_the_unguarded_winner():
+    rows = _concentrated_vs_balanced_rows()
+    winner = select_best(rows, 'L1', max_series_share=None)['*']
+    assert winner['entry_toggles'] == 'E'
+    assert winner['concentration_status'] == 'off'
+    assert winner['max_series_gross_profit_share'] == pytest.approx(0.78)
+
+
+def test_single_series_scope_is_not_applicable_and_still_selected():
+    rows = [
+        _row(symbol='BTCUSDT', interval='1d', toggles='E', pf=1.5, trades=50,
+             gross_profit=150, gross_loss=100),
+        _row(symbol='BTCUSDT', interval='1d', toggles='E,M', pf=2.0, trades=50,
+             gross_profit=200, gross_loss=100),
+    ]
+    winner = select_best(rows, 'L5')['BTCUSDT:1d']
+    assert winner['entry_toggles'] == 'E,M'
+    assert winner['concentration_status'] == 'not_applicable'
+    assert winner['max_series_gross_profit_share'] == pytest.approx(1.0)
+    assert winner['ex_top_profit_factor'] is None
+    assert winner['scope_series_count'] == 1
+
+
+def test_two_series_scope_is_not_applicable_and_still_selected():
+    rows = [
+        _row(symbol='S1', cluster='majors', toggles='E', trades=50,
+             gross_profit=501, gross_loss=300, pf=501 / 300),
+        _row(symbol='S2', cluster='majors', toggles='E', trades=50,
+             gross_profit=499, gross_loss=300, pf=499 / 300),
+    ]
+    winner = select_best(rows, 'L4')['majors']
+    assert winner['entry_toggles'] == 'E'
+    assert winner['concentration_status'] == 'not_applicable'
+
+
+def test_config_resting_on_two_series_of_a_wide_scope_is_rejected():
+    rows = [
+        _row(symbol='S1', toggles='E', trades=50, gross_profit=300, gross_loss=50, pf=6.0),
+        _row(symbol='S2', toggles='E', trades=50, gross_profit=300, gross_loss=50, pf=6.0),
+    ]
+    for idx in range(1, 7):
+        rows.append(_row(symbol=f'S{idx}', toggles='E,M', trades=50,
+                         gross_profit=60, gross_loss=30, pf=2.0))
+    winner = select_best(rows, 'L1')['*']
+    assert winner['entry_toggles'] == 'E,M'
+    assert winner['rejected_for_concentration'] == 1
+
+
+def test_share_exactly_at_the_threshold_passes():
+    rows = [
+        _row(symbol=f'S{idx}', toggles='E', trades=50,
+             gross_profit=60, gross_loss=30, pf=2.0)
+        for idx in range(1, 6)
+    ]
+    winner = select_best(rows, 'L1')['*']
+    assert winner['max_series_gross_profit_share'] == pytest.approx(0.2)
+    assert winner['concentration_status'] == 'pass'
+
+
+def test_scope_is_absent_when_every_config_breaches():
+    rows = []
+    for toggles, top_gp, rest_gp in (('E', 500, 50), ('E,M', 400, 50)):
+        rows.append(_row(symbol='S1', toggles=toggles, trades=50,
+                         gross_profit=top_gp, gross_loss=50, pf=top_gp / 50))
+        for idx in range(2, 7):
+            rows.append(_row(symbol=f'S{idx}', toggles=toggles, trades=50,
+                             gross_profit=rest_gp, gross_loss=50, pf=rest_gp / 50))
+    assert select_best(rows, 'L1') == {}
+
+
+def test_invalid_on_breach_or_threshold_raises():
+    rows = [_row()]
+    with pytest.raises(ValueError):
+        select_best(rows, 'L1', on_breach='drop')
+    with pytest.raises(ValueError):
+        select_best(rows, 'L1', max_series_share=0)
+    with pytest.raises(ValueError):
+        select_best(rows, 'L1', max_series_share=1.5)
+
+
+def test_guard_default_constants_are_the_proposed_ones():
+    assert MAX_SERIES_GROSS_PROFIT_SHARE == 0.20
+    assert CONCENTRATION_ON_BREACH == 'reject'

@@ -44,6 +44,11 @@ GUARDS, applied to every row before ranking (see `_survives_guards`):
                                   gross_loss is 0 (an all-winners cell); an
                                   inf (or nan) would outrank every real
                                   config automatically if let through.
+  7. concentration guard      -- after pooling, reject (or flag) any finite
+                                  configuration whose max series gross-profit
+                                  share exceeds `max_series_share` when the
+                                  scope has enough series to satisfy it (see
+                                  CONCENTRATION below).
 
 POOLING ACROSS SERIES (L1-L4)
 ------------------------------
@@ -86,6 +91,47 @@ across every contributing series that config has) makes the ratio above
 float('inf'). This is the same hazard guard 6 below stops at the single-cell
 level; `select_best` stops it again here, after pooling and before ranking --
 see test_pooled_gross_loss_of_zero_is_excluded_like_infinite_profit_factor.
+
+CONCENTRATION (guard 7)
+-----------------------
+"Ratio of summed gross_profit to summed gross_loss" is right, and it cannot
+see by itself that one instrument supplied most of the profit. Four measured
+instances in Phase 7 alone motivated this guard:
+
+  - L1's train PF of 5.887 was 78% DOGEUSDT (21 trades, +501.8%, clearing
+    min_trades=20 by one trade), inverting to PF 0.068 out of sample and
+    carrying 60% of the pooled test loss.
+  - The ATR regime filter's pooled test PF of 1.604 (vs shipped NONE 1.305)
+    was 35.3% ZECUSDT; ex-ZECUSDT it collapses to 1.089 vs 1.067.
+  - RECENT_SWING's pooled test PF of 1.635 (vs shipped ATR_OFFSET 1.305) was
+    35.9% ZECUSDT; ex-ZECUSDT it collapses to 1.093 vs 1.067.
+  - RIBBON_OFFSET's pooled test PF of 1.323 was 22.4% ZECUSDT, and the shipped
+    baseline itself was 22.0% ZECUSDT.
+
+Guard 7 measures `max_series_gross_profit_share` -- the largest per-series
+`gross_profit / sum(gross_profit)` via `pooled_concentration` and
+`pool_stats` -- and evaluates `concentration_status` against the scope's total
+distinct series count (`scope_series_count`):
+
+  - `'off'`            -- `max_series_share is None`.
+  - `'not_applicable'` -- `scope_series_count < min_series_for_share(max_series_share)`.
+                          A scope smaller than `ceil(1 / max_series_share)`
+                          cannot satisfy the threshold even at perfectly equal
+                          shares (e.g. a single-series L5 scope is 100% one
+                          series by definition), so it is kept rather than
+                          rejected.
+  - `'pass'`           -- `max_series_gross_profit_share` is `None` (zero
+                          pooled gross profit) or `<= max_series_share`.
+  - `'breach'`         -- `max_series_gross_profit_share > max_series_share`.
+
+Because the check compares against `scope_series_count` rather than the
+configuration's own `series_count`, a configuration resting on only a few
+series inside a wide scope (the DOGEUSDT case: 9 series in L1) IS rejected
+when one series dominates its profit.
+
+MAX_SERIES_GROSS_PROFIT_SHARE (0.20) and CONCENTRATION_ON_BREACH ('reject')
+are PROPOSED defaults pending the project owner's confirmation; change them
+at the top of this module and nowhere else.
 """
 import math
 
@@ -96,6 +142,11 @@ SHIPPED_CONFIG = {
     'filter_threshold': None,
     'entry_toggles': 'E,M,R',
 }
+
+# PROPOSED defaults, pending the project owner's confirmation -- see the module
+# docstring's GUARD 7 section. Change them here and nowhere else.
+MAX_SERIES_GROSS_PROFIT_SHARE = 0.20
+CONCENTRATION_ON_BREACH = 'reject'
 
 # The fields that identify a configuration, independent of which series it
 # was run on. Same key set as SHIPPED_CONFIG so a winner and the L0 floor are
@@ -165,47 +216,110 @@ def _pool(group_rows):
     finite-PF exclusion to this pooled result as to an individual cell;
     select_best does.
 
-    MISSING: a concentration guard. This function has no way to see that a
-    pooled profit factor is mostly one series -- it sums gross_profit and
-    gross_loss and returns a ratio, and that ratio is exactly right by the
-    rule this module uses (POOLING ACROSS SERIES above); "exactly right" and
-    "not dominated by one instrument" are different properties, and nothing
-    here or in select_best checks the second one. A
-    `max_series_gross_profit_share` computed here (each contributing row's
-    gross_profit as a fraction of the group's summed gross_profit) and
-    filtered in select_best beside `math.isfinite` -- the same place
-    `min_trades` already sits -- would catch it. Four measured instances in
-    Phase 7 alone, none caught by any existing guard, none found by this
-    pipeline (all found by a person checking composition by hand after the
-    fact):
-
-      - L1's train PF of 5.887 was 78% DOGEUSDT: 21 trades, +501.8%, clearing
-        min_trades=20 by exactly one trade, inverting to PF 0.068 out of
-        sample and carrying 60% of the pooled test loss.
-      - The ATR regime filter's pooled test PF of 1.604 (vs the shipped
-        NONE's 1.305) was 35.3% ZECUSDT; ex-ZECUSDT it is 1.089 vs 1.067 -- a
-        +0.30 PF edge collapsing to +0.02.
-      - RECENT_SWING's pooled test PF of 1.635 (vs the shipped ATR_OFFSET's
-        1.305) was 35.9% ZECUSDT; ex-ZECUSDT it is 1.093 vs 1.067 -- the same
-        collapse, on a different sweep axis (stop strategy, not filter mode).
-      - RIBBON_OFFSET's pooled test PF of 1.323 was 22.4% ZECUSDT, and even
-        the shipped ATR_OFFSET/NONE baseline itself is 22.0% ZECUSDT -- the
-        same single series sits at 22-36% of pooled test gross profit across
-        every stop strategy swept, not only the ones that looked like a real
-        lever.
-
-    Deliberately NOT implemented here: adding it changes selection and would
-    require re-running selection, the granularity ladder, and re-verifying
-    every published figure downstream of either -- a phase's worth of work to
-    add a guard that would, on this evidence, only strengthen an already
-    negative conclusion (nothing in Phase 7 cleared the gate either way).
-    Left for the next session whose work depends on trusting a pooled figure.
+    A concentration guard now exists alongside `_pool` (leaving `_pool`'s own
+    `(pooled_pf, total_trades)` return contract unchanged): `pool_stats`
+    computes `max_series_gross_profit_share`, `max_share_series`, and
+    `ex_top_profit_factor`, `concentration_status` classifies the result
+    against the scope's series count, and `select_best` applies guard 7 before
+    ranking.
     """
     total_trades = sum(r['metrics']['total'] for r in group_rows)
     total_gross_profit = sum(r['metrics']['gross_profit'] for r in group_rows)
     total_gross_loss = sum(r['metrics']['gross_loss'] for r in group_rows)
     pooled_pf = total_gross_profit / total_gross_loss if total_gross_loss > 0 else float('inf')
     return pooled_pf, total_trades
+
+
+def pooled_concentration(contributions):
+    """
+    Pooled profit factor and single-series concentration stats for an iterable
+    of `(series_key, gross_profit, gross_loss)` tuples (`gross_loss` as a
+    non-negative magnitude, matching compute_stats). Repeated `series_key`
+    entries are summed per series before any ratio or share is computed.
+    Raises ValueError on empty input or any negative gross_profit/gross_loss.
+    """
+    by_series = {}
+    for series_key, gross_profit, gross_loss in contributions:
+        if gross_profit < 0 or gross_loss < 0:
+            raise ValueError(
+                f"gross_profit and gross_loss must be non-negative for {series_key!r}, "
+                f"got ({gross_profit}, {gross_loss})"
+            )
+        prev_gp, prev_gl = by_series.get(series_key, (0, 0))
+        by_series[series_key] = (prev_gp + gross_profit, prev_gl + gross_loss)
+
+    if not by_series:
+        raise ValueError("contributions must be non-empty")
+
+    total_gp = sum(gp for gp, _gl in by_series.values())
+    total_gl = sum(gl for _gp, gl in by_series.values())
+    pooled_pf = total_gp / total_gl if total_gl > 0 else float('inf')
+    series_count = len(by_series)
+
+    if total_gp == 0:
+        max_share = None
+        max_series = None
+        ex_top_pf = None
+    else:
+        shares = {k: gp / total_gp for k, (gp, _gl) in by_series.items()}
+        max_share = max(shares.values())
+        max_series = min(k for k, share in shares.items() if share == max_share)
+        if series_count == 1:
+            ex_top_pf = None
+        else:
+            rem_gp = sum(gp for k, (gp, _gl) in by_series.items() if k != max_series)
+            rem_gl = sum(gl for k, (_gp, gl) in by_series.items() if k != max_series)
+            ex_top_pf = rem_gp / rem_gl if rem_gl > 0 else float('inf')
+
+    return {
+        'profit_factor': pooled_pf,
+        'gross_profit': total_gp,
+        'gross_loss': total_gl,
+        'series_count': series_count,
+        'max_series_gross_profit_share': max_share,
+        'max_share_series': max_series,
+        'ex_top_profit_factor': ex_top_pf,
+    }
+
+
+def pool_stats(group_rows):
+    """
+    Row-shaped adapter around `pooled_concentration` for `backtest_result`-shaped
+    rows (the same shape `_pool` accepts). Keys each row by
+    `f"{row['symbol']}:{row['interval']}"` and adds `total_trades`.
+    """
+    contributions = [
+        (f"{r['symbol']}:{r['interval']}", r['metrics']['gross_profit'], r['metrics']['gross_loss'])
+        for r in group_rows
+    ]
+    stats = pooled_concentration(contributions)
+    stats['total_trades'] = sum(r['metrics']['total'] for r in group_rows)
+    return stats
+
+
+def min_series_for_share(max_series_share):
+    """
+    Smallest number of series for which `max_series_share` is mathematically
+    attainable (`ceil(1 / max_series_share)`), tolerating float division noise
+    so exact reciprocals do not round up by one.
+    """
+    if isinstance(max_series_share, bool) or not (0 < max_series_share <= 1):
+        raise ValueError(f"max_series_share must be in (0, 1], got {max_series_share!r}")
+    return math.ceil((1.0 / max_series_share) * (1.0 - 1e-12))
+
+
+def concentration_status(share, scope_series_count, max_series_share):
+    """
+    Classify a pooled configuration's concentration against `scope_series_count`
+    and `max_series_share`: one of 'off', 'not_applicable', 'pass', or 'breach'.
+    """
+    if max_series_share is None:
+        return 'off'
+    if scope_series_count < min_series_for_share(max_series_share):
+        return 'not_applicable'
+    if share is None or share <= max_series_share:
+        return 'pass'
+    return 'breach'
 
 
 def _config_field(config_key, field_name):
@@ -272,18 +386,26 @@ def _break_tie(tied_config_keys, by_config):
     return tied[0]
 
 
-def select_best(rows, level, min_trades=20):
+def select_best(rows, level, min_trades=20,
+                max_series_share=MAX_SERIES_GROSS_PROFIT_SHARE,
+                on_breach=CONCENTRATION_ON_BREACH):
     """
     Best V1-SL configuration per scope at `level`, chosen using
     `eval_window == 'train'` rows only -- the test window is never read by
     this function. Returns {scope_key: winning_config}; a scope with no
     surviving cells -- or where every surviving config's pooled profit
-    factor is infinite (see POOLING ACROSS SERIES in the module docstring)
-    -- is simply absent from the result, never present with a null or empty
-    value.
+    factor is infinite (see POOLING ACROSS SERIES in the module docstring) or
+    rejected by the concentration guard -- is simply absent from the result,
+    never present with a null or empty value.
 
     `level` is one of 'L1'..'L5' (see the module docstring's table for scope
     keys). L0 is not selected: use the SHIPPED_CONFIG constant directly.
+
+    `max_series_share` sets the guard 7 ceiling on any single series' share of
+    pooled gross profit (default `MAX_SERIES_GROSS_PROFIT_SHARE`, or `None` to
+    disable the guard). `on_breach` must be `'reject'` (drop breaching finite
+    configurations before ranking) or `'flag'` (keep all finite configurations
+    and annotate their status).
 
     Each winning_config dict carries the five fields that identify a
     configuration (the same keys as SHIPPED_CONFIG, so a winner and the L0
@@ -296,6 +418,18 @@ def select_best(rows, level, min_trades=20):
         configuration) survived the guards for this scope -- e.g. "best of
         270" -- the number that makes the holdout meaningful rather than
         pedantic.
+      - max_series_gross_profit_share: top series share of pooled gross profit
+        (or None when summed gross profit is 0)
+      - max_share_series: `'symbol:interval'` key holding that top share (or None)
+      - ex_top_profit_factor: pooled PF with `max_share_series` removed (or None
+        for a single-series config or zero pooled gross profit)
+      - scope_series_count: distinct `'symbol:interval'` series among guard-
+        surviving rows in this scope across all configurations
+      - concentration_status: guard 7 outcome ('off', 'not_applicable',
+        'pass', or 'breach') for the winning configuration
+      - rejected_for_concentration: count of finite configurations dropped by
+        guard 7 in this scope (always 0 when `on_breach == 'flag'` or the guard
+        is off)
 
     TIE-BREAK CASCADE
     ------------------
@@ -349,6 +483,10 @@ def select_best(rows, level, min_trades=20):
         raise ValueError(
             f"select_best handles L1-L5, got {level!r}; L0 is SHIPPED_CONFIG, not selected"
         )
+    if on_breach not in ('reject', 'flag'):
+        raise ValueError(f"on_breach must be 'reject' or 'flag', got {on_breach!r}")
+    if max_series_share is not None:
+        min_series_for_share(max_series_share)
 
     survivors = [row for row in rows if _survives_guards(row, min_trades)]
 
@@ -358,30 +496,67 @@ def select_best(rows, level, min_trades=20):
 
     result = {}
     for scope_key, scope_rows in by_scope.items():
+        scope_series_count = len({f"{row['symbol']}:{row['interval']}" for row in scope_rows})
         by_config = {}
         for row in scope_rows:
             config_key = tuple(row[field] for field in _CONFIG_FIELDS)
             by_config.setdefault(config_key, []).append(row)
 
-        pooled = {config_key: _pool(group_rows) for config_key, group_rows in by_config.items()}
-        # A pooled gross_loss of exactly 0 makes _pool return float('inf') --
-        # the same hazard guard 6 excludes at the single-cell level, mirrored
-        # here after pooling: drop it before ranking, not after, or an
+        stats_by_config = {
+            config_key: pool_stats(group_rows)
+            for config_key, group_rows in by_config.items()
+        }
+        status_by_config = {
+            config_key: concentration_status(
+                stats['max_series_gross_profit_share'],
+                scope_series_count,
+                max_series_share,
+            )
+            for config_key, stats in stats_by_config.items()
+        }
+        # A pooled gross_loss of exactly 0 makes pool_stats return float('inf')
+        # -- the same hazard guard 6 excludes at the single-cell level,
+        # mirrored here after pooling: drop it before ranking, not after, or an
         # infinite pooled PF wins the scope automatically.
-        finite_pooled = {k: v for k, v in pooled.items() if math.isfinite(v[0])}
-        if not finite_pooled:
+        finite_configs = {
+            k: stats for k, stats in stats_by_config.items()
+            if math.isfinite(stats['profit_factor'])
+        }
+        if not finite_configs:
             continue
-        best_pf = max(pf for pf, _total_trades in finite_pooled.values())
-        tied_config_keys = [k for k, (pf, _total_trades) in finite_pooled.items() if pf == best_pf]
+
+        if on_breach == 'reject':
+            eligible_configs = {
+                k: stats for k, stats in finite_configs.items()
+                if status_by_config[k] != 'breach'
+            }
+            rejected_for_concentration = len(finite_configs) - len(eligible_configs)
+        else:
+            eligible_configs = finite_configs
+            rejected_for_concentration = 0
+
+        if not eligible_configs:
+            continue
+
+        best_pf = max(stats['profit_factor'] for stats in eligible_configs.values())
+        tied_config_keys = [
+            k for k, stats in eligible_configs.items() if stats['profit_factor'] == best_pf
+        ]
         best_config_key = (_break_tie(tied_config_keys, by_config) if len(tied_config_keys) > 1
-                            else tied_config_keys[0])
-        best_pf, best_total_trades = finite_pooled[best_config_key]
+                           else tied_config_keys[0])
+        best_stats = eligible_configs[best_config_key]
 
         winner = dict(zip(_CONFIG_FIELDS, best_config_key))
-        winner['profit_factor'] = best_pf
-        winner['total_trades'] = best_total_trades
+        winner['profit_factor'] = best_stats['profit_factor']
+        winner['total_trades'] = best_stats['total_trades']
         winner['series_count'] = len(by_config[best_config_key])
         winner['candidates_considered'] = len(scope_rows)
+        winner['max_series_gross_profit_share'] = best_stats['max_series_gross_profit_share']
+        winner['max_share_series'] = best_stats['max_share_series']
+        winner['ex_top_profit_factor'] = best_stats['ex_top_profit_factor']
+        winner['scope_series_count'] = scope_series_count
+        winner['concentration_status'] = status_by_config[best_config_key]
+        winner['rejected_for_concentration'] = rejected_for_concentration
         result[scope_key] = winner
 
     return result
