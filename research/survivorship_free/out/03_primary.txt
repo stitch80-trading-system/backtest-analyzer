@@ -1,0 +1,138 @@
+symbols 930 | ever admitted 686 | of which delisted 133
+first admission day 2020-04-30 | admitted coins per day, yearly mean: {2020: 16.5, 2021: 91.3, 2022: 110.0, 2023: 139.9, 2024: 192.5, 2025: 202.6, 2026: 175.4}
+trades 10005 on 637 coins | on delisted coins 1684 | first entry 2020-05-10 last 2026-11-29
+exit mix {'stop': 5788, 'same': 3457, 'rev': 604, 'eod': 156} | median bars 17.0 | mean fee R 0.0084 mean funding R 0.0219
+stop distance quantiles {0.0: 0.008, 0.01: 0.0372, 0.05: 0.0611, 0.5: 0.1359, 0.95: 0.3023, 0.99: 0.471, 1.0: 1.7619}
+
+== Trade level (R units; month-block bootstrap, 10,000 draws, seed 7)
+full                         n= 10005 win=0.37 meanR=+0.082 grossR=+0.112 medR=-0.98 PF(R)=1.14 CI meanR[-0.064,+0.256] PF[0.90,1.45] P(<=0)=0.154
+long                         n=  4747 win=0.31 meanR=-0.029 grossR=+0.026 medR=-1.00 PF(R)=0.95 CI meanR[-0.245,+0.227] PF[0.65,1.39] P(<=0)=0.603
+short                        n=  5258 win=0.43 meanR=+0.183 grossR=+0.191 medR=-0.97 PF(R)=1.33 CI meanR[-0.073,+0.475] PF[0.88,1.94] P(<=0)=0.094
+entry year 2020              n=   166 win=0.34 meanR=+0.512 grossR=+0.701 medR=-0.95 PF(R)=1.84 CI meanR[-0.305,+1.574] PF[0.54,3.62] P(<=0)=0.222
+entry year 2021              n=  1009 win=0.41 meanR=+0.320 grossR=+0.433 medR=-0.96 PF(R)=1.55 CI meanR[-0.100,+0.816] PF[0.85,2.75] P(<=0)=0.072
+entry year 2022              n=  1114 win=0.38 meanR=-0.050 grossR=-0.037 medR=-0.99 PF(R)=0.92 CI meanR[-0.334,+0.261] PF[0.54,1.54] P(<=0)=0.619
+entry year 2023              n=  1569 win=0.39 meanR=+0.054 grossR=+0.082 medR=-0.98 PF(R)=1.09 CI meanR[-0.225,+0.432] PF[0.66,1.92] P(<=0)=0.397
+entry year 2024              n=  2249 win=0.30 meanR=-0.145 grossR=-0.115 medR=-0.99 PF(R)=0.78 CI meanR[-0.352,+0.067] PF[0.51,1.11] P(<=0)=0.912
+entry year 2025              n=  2258 win=0.41 meanR=+0.290 grossR=+0.304 medR=-0.96 PF(R)=1.53 CI meanR[-0.171,+0.864] PF[0.73,2.88] P(<=0)=0.139
+entry year 2026              n=  1640 win=0.37 meanR=+0.035 grossR=+0.035 medR=-0.97 PF(R)=1.06 CI meanR[-0.097,+0.174] PF[0.85,1.35] P(<=0)=0.289
+survivor coins               n=  8321 win=0.37 meanR=+0.094 grossR=+0.124 medR=-0.99 PF(R)=1.16 CI meanR[-0.059,+0.273] PF[0.91,1.48] P(<=0)=0.125
+delisted coins               n=  1684 win=0.37 meanR=+0.022 grossR=+0.054 medR=-0.98 PF(R)=1.04 CI meanR[-0.139,+0.202] PF[0.79,1.36] P(<=0)=0.408
+
+== Daily series 2020-03-01 .. 2026-11-30 days 2466  SE of annual Sharpe 0.38
+              strategy  Sharpe full  CAGR%@20vol  MaxDD%@20vol  corr B&H  corr TSMOM30
+    EMA Wave (shipped)         0.42         6.55        -29.67      0.07          0.63
+    EMA Wave long only         0.31         4.22        -40.91      0.67          0.28
+   EMA Wave short only         0.21         2.20        -27.73     -0.70          0.53
+           Buy&hold EW         0.41         6.37        -30.77      1.00         -0.22
+Buy&hold EW vol-scaled         0.29         3.87        -35.38      0.95         -0.21
+          BTC buy&hold         0.79        14.68        -35.11      0.73         -0.17
+         TSMOM 30d L/S         0.80        15.14        -18.77     -0.22          1.00
+         TSMOM 90d L/S         0.30         4.08        -32.88     -0.16          0.51
+             SMA50 L/S         0.70        12.76        -20.46     -0.26          0.92
+            SMA100 L/S         0.38         5.82        -30.05     -0.24          0.77
+            SMA200 L/S         0.06        -0.76        -37.39     -0.28          0.56
+     EMA8/21 cross L/S         0.60        10.56        -23.25     -0.25          0.87
+   TSMOM 30d long/flat         0.81        15.19        -30.73      0.71          0.47
+      SMA100 long/flat         0.56         9.56        -30.22      0.73          0.34
+        Donchian20 L/S         0.52         8.85        -23.96     -0.09          0.86
+       naive trend avg         0.55         9.38        -23.06     -0.24          0.89
+
+Sharpe by year
+                        2020  2021  2022  2023  2024  2025  2026
+EMA Wave (shipped)      0.04  1.50  0.14  0.18 -1.01  1.21 -0.09
+  EMA Wave long only    0.62  1.69 -2.18  0.89 -0.60 -0.71 -0.20
+  EMA Wave short only  -1.21 -0.93  1.04 -0.67 -0.67  1.59  0.10
+Buy&hold EW             1.21  1.96 -1.19  1.52  0.46 -0.93 -0.08
+Buy&hold EW vol-scaled  1.39  2.11 -1.45  1.24  0.45 -1.08 -0.43
+BTC buy&hold            2.27  0.98 -1.28  2.35  1.75  0.05 -0.72
+TSMOM 30d L/S           0.11  2.40  0.50  1.11  0.46  0.57  0.10
+TSMOM 90d L/S          -0.32  0.96  0.37 -0.35  1.01  0.40 -0.44
+SMA50 L/S              -0.05  1.43  0.57  1.12  0.41  0.56  0.74
+SMA100 L/S             -0.29  0.81  0.45  0.41  0.44  0.28  0.38
+SMA200 L/S             -0.12 -0.36  1.17 -1.28  0.18 -0.08  0.37
+EMA8/21 cross L/S       0.07  1.32  0.38  0.92  0.36  0.38  0.77
+TSMOM 30d long/flat     1.00  3.00 -1.31  1.76  0.70 -0.77 -0.37
+SMA100 long/flat        0.84  1.94 -2.60  1.37  0.66 -1.21 -0.15
+Donchian20 L/S          0.15  1.40  0.33  0.68 -0.03  0.70  0.42
+naive trend avg        -0.07  1.33  0.61  0.46  0.46  0.45  0.38
+
+== Alpha regressions (HAC, 10 lags)
+full ['Buy&hold EW'] alpha/yr(in vol units)=0.39 t=0.96 R2=0.01 betas t {'Buy&hold EW': 0.9}
+full ['naive trend avg', 'Buy&hold EW'] alpha/yr(in vol units)=-0.12 t=-0.49 R2=0.59 betas t {'naive trend avg': 18.4, 'Buy&hold EW': 5.3}
+full REVERSE naive on EMA Wave+B&H: alpha=0.36 t=1.56
+
+== Decision statistics
+T1  HAC t of alpha, EMA Wave on [naive trend avg, Buy&hold EW], 2020-03-01..2026-11-30: -0.490
+T2  lower bound of 95% month-block bootstrap CI of PF(R), n=10005: 0.897  (PF 1.138, CI [0.897,1.454])
+T3  PF(R) after removing the best ceil(1%)=101 trades: 0.927
+
+PRIMARY: T1=-0.49 (>=2.0?) T2=0.897 (>1.0?) T3=0.927 (>=1.0?) => FAIL
+
+== Top 10 trades by R
+  symbol         t0         t1  side     entry      exit      stop  why  bars         R
+ DOTUSDT 2020-12-21 2021-03-23     1  4.877000  34.23700  4.501318 same    92 64.096863
+MANAUSDT 2021-10-27 2021-12-03     1  0.756400   3.90270  0.689648 same    37 45.826785
+DOGEUSDT 2021-03-22 2021-05-12     1  0.054912   0.39081  0.046872 same    51 39.375621
+SANDUSDT 2021-10-10 2021-12-09     1  0.747530   5.19283  0.636136 same    60 38.755630
+ SOLUSDT 2023-10-12 2024-01-06     1 21.274000  93.79900 19.402039 same    86 37.112569
+ ETCUSDT 2021-03-21 2021-05-20     1 11.997000  73.67500 10.117568 same    60 31.664212
+ BNBUSDT 2021-01-21 2021-03-25     1 38.647000 233.85200 32.985195 same    63 30.381349
+DOGEUSDT 2024-10-01 2024-12-17     1  0.106790   0.39393  0.097470 same    77 29.549891
+EVAAUSDT 2026-11-10 2026-11-30     1  1.076600  16.82130  0.546931  eod    20 29.273745
+ TRXUSDT 2024-11-05 2024-12-18     1  0.159960   0.25776  0.156505 same    43 26.816641
+sum of top 10 = 372.9 R of total 822.1 R => 45.4%
+
+== 5 largest negative trades
+    symbol         t0         t1  side   entry     exit     stop  why  bars         R
+NATGASUSDT 2026-09-29 2026-10-30     1 3.02700 2.868522 2.868522 stop    31 -3.229029
+   NFPUSDT 2026-05-12 2026-07-01    -1 0.01469 0.017584 0.017584 stop    50 -2.282012
+   LSKUSDT 2025-11-29 2025-11-30    -1 0.22580 0.256349 0.256349 stop     1 -1.908422
+    IDUSDT 2024-01-29 2024-02-07    -1 0.29230 0.328136 0.328136 stop     9 -1.867241
+  HIVEUSDT 2026-05-23 2026-05-31    -1 0.06094 0.067414 0.067414 stop     8 -1.822764
+
+== 5 largest positive trades
+  symbol         t0         t1  side     entry     exit      stop  why  bars         R
+ DOTUSDT 2020-12-21 2021-03-23     1  4.877000 34.23700  4.501318 same    92 64.096863
+MANAUSDT 2021-10-27 2021-12-03     1  0.756400  3.90270  0.689648 same    37 45.826785
+DOGEUSDT 2021-03-22 2021-05-12     1  0.054912  0.39081  0.046872 same    51 39.375621
+SANDUSDT 2021-10-10 2021-12-09     1  0.747530  5.19283  0.636136 same    60 38.755630
+ SOLUSDT 2023-10-12 2024-01-06     1 21.274000 93.79900 19.402039 same    86 37.112569
+
+trades with |R|>150: 0
+trades with |R|>30: 7 | R < -3: 1
+profitable coins 299 / 637 | top5 {'DOTUSDT': 68.2, 'DOGEUSDT': 64.0, 'BNBUSDT': 63.0, 'SANDUSDT': 40.1, 'SOLUSDT': 39.7} | bottom5 {'TAOUSDT': -15.6, 'DARUSDT': -16.9, 'JTOUSDT': -17.3, 'MTLUSDT': -18.4, 'XRPUSDT': -18.5}
+   drop top   1: total R    +758.0 PF 1.127
+   drop top   3: total R    +672.8 PF 1.113
+   drop top   5: total R    +597.0 PF 1.100
+   drop top  10: total R    +449.3 PF 1.075
+   drop top  20: total R    +270.8 PF 1.045
+   drop top  50: total R     -39.8 PF 0.993
+   drop top 100: total R    -426.7 PF 0.929
+
+== Delisting check: LUNAUSDT
+last bars:
+         t   open    high     low   close  quote_volume
+2022-05-06 82.286 82.9910 76.9530 77.2430  1.273351e+09
+2022-05-07 77.243 77.4440 62.6790 68.1260  2.153612e+09
+2022-05-08 68.126 68.5290 59.3500 64.2370  3.931984e+09
+2022-05-09 64.241 65.3160 29.6410 30.1060  9.560894e+09
+2022-05-10 30.121 39.8000 13.2200 17.5050  2.227905e+10
+2022-05-11 17.506 19.6800  0.4761  1.0902  2.880971e+10
+2022-05-12  1.090  1.3828  0.0031  0.0080  5.311417e+09
+LUNAUSDT trades exiting from 2022-04:
+ none
+LUNAUSDT segments: [('LUNAUSDT#0', '2021-01-28', '2022-02-25', 394), ('LUNAUSDT#1', '2022-03-01', '2022-05-12', 71)]
+signals from 2022-01 (admitted flag):
+         t  sig  close        stp  admitted
+2022-01-05    1 78.433  65.730674      True
+2022-02-15   -1 56.809  67.356366      True
+2022-04-18   -1 91.031 103.347605     False
+all LUNAUSDT trades entered from 2021-10:
+  symbol         t0         t1  side  entry      exit      stop  why  bars         R
+LUNAUSDT 2021-10-27 2021-11-17     1 39.927 43.233000 33.305391 same    21  0.340399
+LUNAUSDT 2021-11-17 2021-11-24     1 43.233 38.156009 38.156009 stop     7 -1.034632
+LUNAUSDT 2021-12-13 2022-01-05     1 52.923 78.433000 40.999138 same    23  2.236747
+LUNAUSDT 2022-01-05 2022-01-08     1 78.433 65.730674 65.730674 stop     3 -1.010270
+LUNAUSDT 2022-02-15 2022-02-25    -1 56.809 67.356366 67.356366 stop    10 -1.005731
+
+trades closed by end of series: 156, on delisted coins 33, their mean R +2.349, sum +77.5
