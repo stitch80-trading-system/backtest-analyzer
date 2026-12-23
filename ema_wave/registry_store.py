@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Backing stores for registry.py's lookup() — Phase 4 (task-4-brief.md).
+Backing stores for registry.py's lookup() — Phase 4.
 
 Two concrete stores, CsvStore and PostgresStore, sit behind the Store protocol
 below. registry.py's lookup() is the ONLY caller of Store.rows() — the
@@ -18,7 +18,7 @@ all valid to return — turning "more than one" into UnknownListing is
 lookup()'s job, not the store's.
 
 psycopg2 is imported lazily, below — it's only needed by PostgresStore, and
-only once one is actually constructed (REGISTRY_DSN set). registry.py:22 does
+only once one is actually constructed (REGISTRY_DSN set). registry.py does
 `import registry_store` unconditionally, so a hard module-level `import
 psycopg2` here would make psycopg2 a required dependency of every one of
 registry.py's callers, even ones that only ever use CsvStore — directly
@@ -50,8 +50,7 @@ class Store(Protocol):
         on — CsvStore's own wire_symbol column for CsvStore, `storage_symbol`
         for PostgresStore (see each implementation's docstring for the exact
         value registry.lookup() passes) — never a single symbol namespace name
-        for both, since the two stores genuinely match on different ones
-        (task-4-findings-r1.md / the final-review-wave FIX 3 naming cleanup).
+        for both, since the two stores genuinely match on different ones.
         """
         ...
 
@@ -75,7 +74,7 @@ class CsvStore:
     def _csv_path(self) -> Path:
         """
         `.resolve()`s a TRADING_REGISTRY_CSV override the same way
-        DEFAULT_CSV_PATH already is (task-4-findings-r1.md M1) — a relative
+        DEFAULT_CSV_PATH already is — a relative
         override must still produce a resolved (absolute) path in the
         FileNotFoundError below, not the relative string as typed.
         """
@@ -87,7 +86,7 @@ class CsvStore:
         The absolute path this store actually reads — same resolution
         `_load_rows()` uses internally, exposed as its own public method rather
         than a caller reaching into a private one. Provenance reporting
-        (registry.store_provenance(), the final-review-wave FIX 1: "nothing in
+        (registry.store_provenance(): "nothing in
         the analyzer's output records which store was used") is the reason this
         exists — it's what lets a JSON report say exactly which file backed a
         CSV-store run, not merely that it was "csv".
@@ -149,7 +148,7 @@ class PostgresStore:
         `match_key` is the untouched original symbol (e.g. 'BTCUSDT') —
         PostgresStore matches it against `storage_symbol`, the DB's API-ready
         column, which already carries the full form and needs no suffix strip
-        (task-4-brief.md's "one behavioural difference" section) — unlike
+        (the one behavioural difference between the stores) — unlike
         CsvStore, which matches its own wire_symbol column instead (see that
         class's rows()). `venue` is already lower-cased by the caller, matching
         how it's seeded.
@@ -159,7 +158,7 @@ class PostgresStore:
         DISTINCT on the listing-identifying columns collapses that back to the
         single row per listing lookup() expects; without it every symbol with
         both intervals seeded would spuriously multi-match and UnknownListing
-        would fire for all of them (task-4-brief.md point 4). Verified against
+        would fire for all of them. Verified against
         the live seed: every (venue, storage_symbol) pair collapses to exactly
         one distinct row — funding/fee/cluster never vary by interval.
 
@@ -211,8 +210,8 @@ class PostgresStore:
         devops/docker/init-scripts/006-instrument-registry.sql's view
         definition), queried fresh on every call (no caching), same as rows().
 
-        Provenance reporting only (registry.store_provenance(), the
-        final-review-wave FIX 1) — never the DSN, which carries a password and
+        Provenance reporting only (registry.store_provenance()) — never the DSN,
+        which carries a password and
         must never reach a file or log. This is the value that tells a reader
         WHICH registry version a Postgres-backed run's numbers actually came
         from, so a later screener re-run or a Postgres-only fee edit that bumps

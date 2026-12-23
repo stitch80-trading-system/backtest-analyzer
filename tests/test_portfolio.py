@@ -1,6 +1,6 @@
 """
 Tests for portfolio.run_portfolio — the shared-equity portfolio simulator. Binding
-spec: EXECUTION_MODEL.md §5, task-5-6-brief.md.
+spec: EXECUTION_MODEL.md §5.
 """
 
 from datetime import datetime, timedelta
@@ -34,7 +34,7 @@ def _listing(symbol, cluster_id, costs_modelled=True, fee_bps=0.0, funding_apr=0
 
 def test_shared_equity_win_on_one_series_raises_size_of_next_entry_on_another():
     """
-    task-5-6-brief.md §Model: "Each new position risks 1% of CURRENT portfolio
+    The model: "Each new position risks 1% of CURRENT portfolio
     equity" — not each series' own isolated $100K. AAA wins and closes (EOD) before
     BBB's signal ever fires; BBB's position size must be computed off the boosted
     equity, not INITIAL_DEPOSIT.
@@ -125,7 +125,7 @@ def test_max_positions_per_cluster_rejects_second_from_same_cluster_admits_diffe
 
 def test_cluster_slot_frees_when_a_same_cluster_position_closes_admitting_a_later_signal():
     """
-    I3 (task-5-6-findings-r1.md): the `cluster_open_count[pos.cluster_id] -= 1`
+    The `cluster_open_count[pos.cluster_id] -= 1`
     decrement on exit is completely untested by every other test in this file —
     they only ever check admission at ONE timestamp, so deleting that line
     produces zero failures elsewhere. Here AAA (cluster c1) closes at bar 1
@@ -164,7 +164,7 @@ def test_cluster_slot_frees_when_a_same_cluster_position_closes_admitting_a_late
 
 def test_admission_order_is_cluster_then_symbol_deterministic_regardless_of_input_order():
     """
-    task-5-6-brief.md: admission order is (cluster_id, symbol) ascending. Cluster
+    admission order is (cluster_id, symbol) ascending. Cluster
     'a' vs 'b' is chosen to DISAGREE with the symbols' own alphabetic order (ZZZ is
     cluster 'a', AAA is cluster 'b') so admitting ZZZ over AAA genuinely proves
     cluster_id is the PRIMARY sort key, not symbol. Run with series_inputs in both
@@ -201,7 +201,7 @@ def test_admission_order_is_cluster_then_symbol_deterministic_regardless_of_inpu
 
 def test_exit_on_a_bar_frees_the_slot_a_new_signal_on_that_same_bar_then_takes():
     """
-    task-5-6-brief.md: "Exits resolve before entries within a timestamp." AAA's
+    "Exits resolve before entries within a timestamp." AAA's
     position closes (EOD) on bar 2; BBB's brand-new signal on that SAME timestamp
     must see the freed slot, not the pre-close count — with max_concurrent_positions
     =1, BBB is admitted only if step 1 (resolve) truly ran before step 2 (admit).
@@ -262,7 +262,7 @@ def test_proxy_listing_raises():
 
 def test_multi_position_variant_raises():
     """
-    A1 (task-5-6-findings-r1.md, adjudication): run_portfolio(inputs,
+    run_portfolio(inputs,
     VARIANTS['V5-Multi']) used to silently return a plausible-looking result
     that was not actually V5 — this module holds at most one open position per
     series and never read variant_cfg['multi']. Now raises instead, the same
@@ -284,7 +284,7 @@ def test_multi_position_variant_raises():
 
 def test_signal_type_is_indexed_directly_not_defaulted():
     """
-    Minor (task-5-6-findings-r1.md): `sig.get('signal_type')` used a silent
+    `sig.get('signal_type')` used a silent
     default while sig['signal']/sig['close']/sig['sl_price'] already index
     directly — a signal missing 'signal_type' is a caller bug and must raise,
     never silently label the trade type None.
@@ -323,7 +323,7 @@ def test_costs_modelled_listing_with_no_cluster_also_raises():
 
 def test_rejected_signals_recorded_with_counts_and_reasons_for_all_three_rules():
     """
-    task-5-6-brief.md: "A rejected signal is recorded, never dropped." All three
+    "A rejected signal is recorded, never dropped." All three
     admission rules exercised in one run, each rejection's exact reason asserted:
     BBB shares AAA's cluster (cap already full), CCC carries no usable stop, and
     EEE arrives after the concurrent cap has already filled up on AAA + DDD.
@@ -357,13 +357,13 @@ def test_rejected_signals_recorded_with_counts_and_reasons_for_all_three_rules()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# C1 (task-5-6-findings-r1.md): compute_stats reads honest EXIT chronology, not
+# compute_stats reads honest EXIT chronology, not
 # entry chronology — genuinely overlapping positions, reversed entry/exit order
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_metrics_reflect_exit_chronology_not_entry_chronology_with_overlapping_positions():
     """
-    C1: `trades.sort(key=lambda tr: tr['time'])` used to run before compute_stats,
+    `trades.sort(key=lambda tr: tr['time'])` used to run before compute_stats,
     and `tr['time']` is the ENTRY time while trades are appended (and equity
     compounds) in EXIT order. AAA enters FIRST (t=0) and exits LAST (t=10, a
     +20,000 win); BBB enters SECOND (t=2, strictly after AAA) and exits FIRST
@@ -378,13 +378,13 @@ def test_metrics_reflect_exit_chronology_not_entry_chronology_with_overlapping_p
       AAA closes second: equity 99,000 -> 119,000 (new peak, dd=0)
       => final_equity=119,000, return_pct=+19.0%, max_dd_pct=1.0%
 
-    (These are deliberately the same figures task-5-6-findings-r1.md's own C1
-    repro uses — reconstructing them independently here is itself a check that
+    (These are deliberately the same figures as the original
+    reproduction of the bug — reconstructing them independently here is itself a check that
     this test models the same defect: entry-sorted, AAA's baked equity=119,000
     would wrongly become trades[-1] only if AAA sorted last by entry among a
     two-trade list — sorting by entry time instead puts AAA first / BBB last,
     so the corrupted reading would show final=99,000 / return=-1.0% /
-    max_dd_pct=~16.8% — the exact numbers in that repro.)
+    max_dd_pct=~16.8% — the exact numbers in that reproduction.)
     """
     signals_a = [signal(0, 'BUY', close=1000, sl=999)]  # dist=1 -> pos_size=(100_000*0.01)/1=1000
     candles_a = [
@@ -411,7 +411,7 @@ def test_metrics_reflect_exit_chronology_not_entry_chronology_with_overlapping_p
     assert (trade_a['time'], trade_b['time']) == (0, 2)            # entry order: AAA, then BBB
     assert (trade_a['exit_time'], trade_b['exit_time']) == (10, 3)  # AAA still exits LAST
 
-    # I5: the returned trades list itself is ordered by exit_time (BBB closed
+    # The returned trades list itself is ordered by exit_time (BBB closed
     # first), not by entry time (which would read AAA, BBB) and not by whichever
     # order they happened to be appended in.
     assert [t['symbol'] for t in result['trades']] == ['BBB', 'AAA']
@@ -424,11 +424,11 @@ def test_metrics_reflect_exit_chronology_not_entry_chronology_with_overlapping_p
 
 def test_equity_curve_is_chronological_and_seeded_with_initial_deposit():
     """
-    I4: equity_curve must be a CURVE (a value at every point in time, starting
+    equity_curve must be a CURVE (a value at every point in time, starting
     from INITIAL_DEPOSIT at the run's first timestamp), not a delta list that
     starts wherever the first trade happens to close, and it must be sorted —
     the "close remaining" tail can append an entry whose time precedes ones the
-    main loop already appended for other series. Reuses the C1 scenario above:
+    main loop already appended for other series. Reuses the exit-order scenario above:
     AAA's own last bar (t=10) is walked by the main loop for BBB's series too
     (BBB has no bar there), so nothing here actually exercises tail-vs-main-loop
     misordering, but the seed/sort/monotonic-value properties are checked
@@ -460,37 +460,37 @@ def test_equity_curve_is_chronological_and_seeded_with_initial_deposit():
 
 def test_equity_curve_stays_chronological_when_a_single_bar_series_closes_first_by_time():
     """
-    I4/N1 lineage, UPDATED for I2 (task-final-wave): before I2, AAA — a
+    Before single-bar series closed at admission, AAA — a
     SINGLE-BAR series (t=5, entry bar == last bar) — had nothing left to ever
     resolve it against inside the main loop, so it stayed open, un-auditably,
     until the "close remaining" tail ran at the very end of the WHOLE
     multi-series timeline, appended out of exit-time order (this test used to
     pin exactly that: "the tail's {time:5,...} entry lands LAST... without the
-    final sort, curve[-1] would be the tail's stale t=5 entry"). I2 closes
+    final sort, curve[-1] would be the tail's stale t=5 entry"). The engine now closes
     AAA immediately instead, at admission (t=5) — see run_portfolio's own
     "step 3" — so this scenario no longer reaches the tail at all; the sort/
     re-derivation this test also pins is, for THIS fixture, now defensive
-    only (append order already equals exit-time order once I2 closes AAA up
+    only (append order already equals exit-time order once AAA is closed up
     front) — kept anyway, the same "an argument no test pins" reasoning
-    task-final-wave M1 applies to run_multi_position's own always-already-
+    that applies to run_multi_position's own always-already-
     sorted append order.
 
-    What DID change observably: I2 also fixes REAL position sizing, not just
-    slot-leaking. Before I2, BBB (entered at t=6, strictly AFTER AAA's t=5
+    What DID change observably: closing at admission also fixes REAL position sizing, not just
+    slot-leaking. Before that change, BBB (entered at t=6, strictly AFTER AAA's t=5
     close) was wrongly sized off the STALE pre-AAA equity (100,000, since
-    AAA's -5.00 loss hadn't been booked yet) — after I2, AAA's equity is
+    AAA's -5.00 loss hadn't been booked yet) — now AAA's equity is
     booked at t=5, so BBB is correctly sized off 99,995. Hand-computed:
       AAA: pos_size=(100_000*0.01)/10=100; gross=0 (same bar in/out);
            fee=(5/2/10_000)*(100+100)*100=5.00 -> pnl=-5.00, exit_time=5
       equity after AAA = 100_000 - 5.00 = 99_995.00
-      BBB: pos_size=(99_995*0.01)/5=199.99 (NOT 200 — the pre-I2 number sized
+      BBB: pos_size=(99_995*0.01)/5=199.99 (NOT 200 — the earlier number sized
            off the stale 100_000); gross=(51-50)*199.99=199.99;
            fee=(5/2/10_000)*(50+51)*199.99=5.0497475
            -> pnl=199.99-5.0497475=194.9402525, exit_time=9
       final_equity = 99_995.00 + 194.9402525 = 100_189.9402525
     """
     signals_a = [signal(5, 'BUY', close=100, sl=90)]
-    candles_a = [bar(5, o=100, h=101, l=99, c=100)]              # single bar -> closes immediately (I2)
+    candles_a = [bar(5, o=100, h=101, l=99, c=100)]              # single bar -> closes immediately
     signals_b = [signal(6, 'BUY', close=50, sl=45)]
     candles_b = [
         bar(6, o=50, h=51, l=49, c=50),
@@ -512,7 +512,7 @@ def test_equity_curve_stays_chronological_when_a_single_bar_series_closes_first_
     trade_a = next(t for t in result['trades'] if t['symbol'] == 'AAA')
     trade_b = next(t for t in result['trades'] if t['symbol'] == 'BBB')
     assert trade_a['pnl'] == pytest.approx(-5.0)
-    # I2: sized off 99_995 (AAA's already-booked equity), not the stale 100_000
+    # Sized off 99_995 (AAA's already-booked equity), not the stale 100_000
     # that produced pos_size=200 / pnl=194.95 before this fix.
     assert trade_b['pos_size'] == pytest.approx(199.99)
     assert trade_b['pnl'] == pytest.approx(194.9402525)
@@ -528,13 +528,13 @@ def test_equity_curve_stays_chronological_when_a_single_bar_series_closes_first_
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# I2 (task-final-wave): a series ending before the portfolio timeline must free
+# A series ending before the portfolio timeline must free
 # its cap slot immediately, not leak it until the "close remaining" tail
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_single_bar_series_frees_its_cap_slot_immediately_for_a_later_signal():
     """
-    I2's exact repro shape: "a trade record saying AAA held zero bars and
+    The exact reproduction shape: "a trade record saying AAA held zero bars and
     closed at t=0, alongside a rejection saying something blocked BBB at t=2,
     with nothing in the output reconciling them." AAA is a SINGLE-BAR series
     (entry bar == its own series' last bar, so it has nothing left to ever be
@@ -577,12 +577,12 @@ def test_single_bar_series_frees_its_cap_slot_immediately_for_a_later_signal():
 
 def test_same_bar_admissions_are_unaffected_by_i2_self_close_this_round():
     """
-    I2's step 3 runs AFTER step 2's own candidates loop has decided every
+    Step 3 (the same-bar self-close) runs AFTER step 2's own candidates loop has decided every
     admission/rejection for `t` (EXECUTION_MODEL.md §5's admission-order rule
     is about earlier ADMISSIONS updating cap state for later candidates in
     the SAME round, not a same-round self-close) — so two single-bar series
     signalling on the SAME timestamp, under a tight concurrent cap, must
-    still resolve exactly as they did before I2: the second is rejected
+    still resolve exactly as they did before step 3 existed: the second is rejected
     against the cap state as it stood when checked, even though the first
     (also single-bar) goes on to free its own slot moments later via step 3.
     """
@@ -599,7 +599,7 @@ def test_same_bar_admissions_are_unaffected_by_i2_self_close_this_round():
     result = run_portfolio(series_inputs, VARIANTS['V1-SL'], caps=caps)
 
     # (cluster_id, symbol) ascending: ('c1', 'AAA') < ('c2', 'BBB') -> AAA admitted,
-    # BBB rejected against the cap AS IT STOOD mid-round — unchanged by I2.
+    # BBB rejected against the cap AS IT STOOD mid-round — unchanged by step 3.
     assert [t['symbol'] for t in result['trades']] == ['AAA']
     assert len(result['rejected_signals']) == 1
     assert result['rejected_signals'][0]['symbol'] == 'BBB'
@@ -607,9 +607,9 @@ def test_same_bar_admissions_are_unaffected_by_i2_self_close_this_round():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# I3 (task-final-wave): _load_portfolio_series — main()'s per-symbol data-guard
+# _load_portfolio_series — main()'s per-symbol data-guard
 # and --segment wiring, extracted so it is directly testable without invoking
-# main() itself (forbidden — task-5-6-brief.md's hard constraint).
+# main() itself (forbidden).
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _write_candles_csv(path, times):
@@ -636,7 +636,7 @@ def _write_registry_csv(path, wire_symbol='AAA'):
 
 def test_load_portfolio_series_longest_default_discards_the_shorter_segment_and_reports_it(tmp_path, monkeypatch):
     """
-    I3: before this fix, main() hardcoded dataguards.longest_segment with no
+    Before this fix, main() hardcoded dataguards.longest_segment with no
     printed trace of what (if anything) was discarded — "a gapped series is
     silently truncated." A short 2-bar segment, a 3-day gap (past the venue
     4h default's 12h tolerance), then a longer 4-bar segment: the default
@@ -671,16 +671,16 @@ def test_load_portfolio_series_longest_default_discards_the_shorter_segment_and_
     assert entry['segments_discarded'] == 1  # real count, not null and not 0
 
     assert 'bars: 6' in data_quality_text        # the WHOLE (unsliced) series
-    assert 'discarded:' in data_quality_text     # I3: no longer silently truncated
+    assert 'discarded:' in data_quality_text     # no longer silently truncated
 
 
 def test_load_portfolio_series_all_mode_yields_one_series_input_per_segment_disambiguated(tmp_path, monkeypatch):
     """
-    I3's --segment all: every segment is run, each admitted into the shared
+    --segment all: every segment is run, each admitted into the shared
     portfolio as its own series, labelled via the SAME _segment_label
     analyze.py's own CSVs/charts use — so two segments of one symbol never
-    collide inside one shared-equity portfolio run (mirrors M3's fix for
-    analyze.py's JSON path).
+    collide inside one shared-equity portfolio run (mirrors the same
+    disambiguation in analyze.py's JSON path).
     """
     monkeypatch.setenv('TRADING_REGISTRY_CSV', str(tmp_path / 'registry.csv'))
     _write_registry_csv(tmp_path / 'registry.csv', wire_symbol='AAA')

@@ -15,7 +15,7 @@ Expects files in the same directory:
 This file used to carry its own copy of the sizing/ordering/breakeven engine, with
 all three of that copy's original defects still live (absolute-epsilon sizing, a
 gap filling at the stop instead of the actual open, and an opposite-signal close
-with no stop check at all — task 2.3 review finding I1). It now imports the single
+with no stop check at all). It now imports the single
 shared implementation from analyze.py / execution.py instead of maintaining a
 second, divergent copy of EXECUTION_MODEL.md §1's ordering rule. See the comment
 on the compute_stats import below for why that one is imported too, not kept as
@@ -31,22 +31,21 @@ from analyze import (
     INITIAL_DEPOSIT, RISK_PCT, FALLBACK_SL_PCT, VARIANTS,
     parse_float, parse_time, load_signals,
     # load_candles is unused directly in this file's own main() below (which
-    # calls _load_and_guard_candles instead, task 6.G) but stays imported here
+    # calls _load_and_guard_candles instead) but stays imported here
     # because analyze_adx_compare.py does `from analyze_multi import
     # (..., load_candles, ...)`, relying on this file re-exporting it. Removing
-    # it would be exactly the kind of signature/import drift task 6.4's
-    # re-review checked analyze_adx_compare.py for.
+    # it would be exactly the kind of signature/import drift that would
+    # break analyze_adx_compare.py.
     load_candles,
     # G3 then G1 (EXECUTION_MODEL.md §4) on the shared load_candles, so this
     # file gets the same guard behaviour as analyze.py's main() without
     # reimplementing repair_ohlc/check_positive_prices itself.
     _load_and_guard_candles,
-    # The same printed block analyze.py uses (task-guards-findings-r1.md I3):
-    # called with segments=None here, since G2 is not wired into this file (see
-    # the comment at the call site below) — the block still prints
-    # unconditionally either way, clean or not.
+    # The same printed block analyze.py uses. _load_guarded_proxy_series below
+    # runs G2 (segment_series) and passes the segments to it, and the block is
+    # printed unconditionally, clean or not.
     _data_quality_block,
-    # B3 (task-final-wave-findings-r2.md): out-of-segment signal counting, so the
+    # Out-of-segment signal counting, so the
     # printed `signals` count can say how many of them are outside the segment
     # actually run — same helper, same reason analyze.py's own main() uses it
     # (see the call site below).
@@ -57,39 +56,32 @@ from analyze import (
     # was written for this file's own (now-deleted) engine's trade-dict shape
     # (`exit_reason`, `entry_price`, ...) and would KeyError on the shape the
     # shared engine above actually returns (`status`, `entry`, ...). It was not a
-    # deliberately-different metrics view — task-2-3-report.md's "Fix round 1"
-    # section has the full comparison and flags this for the reviewer's ruling.
+    # deliberately-different metrics view.
     compute_stats,
 )
-from execution import resolve_bar_exit, is_usable_stop  # noqa: F401 — re-exported per finding I1
+from execution import resolve_bar_exit, is_usable_stop  # noqa: F401; re-exported
 import dataguards
 import registry
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# G2 wiring (task-final-wave I5)
+# G2 wiring
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _load_guarded_proxy_series(symbol, interval, base_dir, allow_nonpositive):
     """
-    Load + guard (G1/G2/G3) ONE proxy symbol's series for this file's main()
-    (task-final-wave I5) — extracted so the G2 wiring below is directly
-    testable without invoking main() itself (forbidden — task-5-6-brief.md's
-    hard constraint — the same reason analyze.py's _data_quality_block/
-    _segment_label/_build_series_report_entry were extracted out of ITS
-    main()).
+    Load + guard (G1/G2/G3) ONE proxy symbol's series for this file's main() —
+    extracted so the G2 wiring below is directly testable without invoking
+    main() itself (tests must not), the same reason analyze.py's
+    _data_quality_block/_segment_label/_build_series_report_entry were extracted
+    out of its main().
 
-    G2 (series-gap segmentation) was NOT wired into this file before this
-    fix — the stale comment this replaces claimed "the gap evidence
-    (task-guards-brief.md) is specific to the venue 4h series analyze.py
-    handles, not this file's Yahoo/Tier-B 1d instruments." That was false:
-    dataguards.resolve_max_gap_intervals's widened proxy+1d default (5
-    intervals / 120h, covering a Good-Friday-class closure) exists
-    PRECISELY for the calendar-gapped daily data this file reads
-    (allcandles_{symbol}_1d.csv) — the real proxy files, read only here,
-    not by analyze.py --data-source proxy (which resolves a DIFFERENT,
-    unreached candles_{sym}_1d.csv path — see I5's own finding). So a
-    Critical-severity guard fix shipped a branch nothing reached, and every
-    proxy daily series was silently computed straight across its own gap.
+    G2 (series-gap segmentation) was once missing from this file, on the wrong
+    assumption that gaps only affected the venue 4h series analyze.py handles.
+    dataguards.resolve_max_gap_intervals's widened proxy+1d default (5 intervals
+    / 120h, covering a Good-Friday-class closure) exists for the calendar-gapped
+    daily data this file reads (allcandles_{symbol}_1d.csv). analyze.py
+    --data-source proxy resolves different file names, so without the wiring
+    here every one of these series was computed straight across its own gaps.
     Always runs the longest contiguous segment (this file has no --segment
     flag of its own, unlike analyze.py/portfolio.py — matches
     analyze.py's own 'longest' default).
@@ -99,7 +91,7 @@ def _load_guarded_proxy_series(symbol, interval, base_dir, allow_nonpositive):
     _data_quality_block's printed text (bars/repairs/segments/discarded) for
     the WHOLE (unsliced) series, for the caller to print unconditionally —
     "a clean series still prints the block — silence is not evidence of
-    cleanliness" (task-guards-findings-r1.md I3), same as analyze.py's own
+    cleanliness", same as analyze.py's own
     main().
     """
     candle_path = base_dir / f'allcandles_{symbol}_{interval}.csv'
@@ -165,14 +157,11 @@ def main():
         signals = load_signals(sig_path)
         # G3 then G1, then G2 (EXECUTION_MODEL.md §4) — same guard behaviour
         # as analyze.py's main(), via the shared helpers (see the import
-        # comment above and _load_guarded_proxy_series's own docstring for
-        # why G2 IS wired in here now, task-final-wave I5 — the stale claim
-        # this replaced ("the gap evidence is specific to the venue 4h series
-        # analyze.py handles") was false: proxy+1d is EXACTLY the
-        # calendar-gapped daily data resolve_max_gap_intervals's widened
-        # tolerance exists for. Printed unconditionally, clean or not
-        # (task-guards-findings-r1.md I3's invariant) — the block now also
-        # reports the resolved gap tolerance and any discarded segment.
+        # comment above and _load_guarded_proxy_series's docstring). G2 matters
+        # here because proxy+1d is calendar-gapped daily data, which is what
+        # resolve_max_gap_intervals's widened tolerance exists for. The block is
+        # printed unconditionally, clean or not, and reports the resolved gap
+        # tolerance and any discarded segment.
         candles, candle_time_idx, data_quality_text = _load_guarded_proxy_series(
             symbol, interval, base_dir, args.allow_nonpositive)
         print()
@@ -190,14 +179,13 @@ def main():
         buy_count = sum(1 for s in signals if s['signal'] == 'BUY')
         sell_count = sum(1 for s in signals if s['signal'] == 'SELL')
 
-        # B3 (task-final-wave-findings-r2.md): `candles` here is already
+        # `candles` here is already
         # _load_guarded_proxy_series's segment-sliced result, but `signals` (like
         # `buy_count`/`sell_count` above and the signal-type breakdown below,
         # deliberately whole-series — a signal-TYPE histogram is not a candle-
         # continuity concern) is not. Printing the bare `len(signals)` next to a
         # candle count that now describes only the segment understated what
-        # "candles" covers relative to "signals" the same way
-        # task-guards-findings-r1.md I4 flagged for analyze.py; annotated the
+        # "candles" covers relative to "signals"; annotated the
         # same way analyze.py's own main() is.
         _in_segment, out_of_segment = _segment_signal_counts(signals, candle_time_idx)
 

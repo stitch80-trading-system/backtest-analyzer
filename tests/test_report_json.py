@@ -1,6 +1,6 @@
 """
 Tests for report_json.py — the consolidated JSON report. Binding spec:
-EXECUTION_MODEL.md §6, task-5-6-brief.md.
+EXECUTION_MODEL.md §6.
 """
 
 import json
@@ -69,8 +69,8 @@ def test_portfolio_block_from_a_real_run_portfolio_round_trips_with_datetime_tim
     `time` type the input series used — a real datetime in production, not the
     plain ints test_portfolio.py uses for its own ordering tests. Chains an actual
     run_portfolio() call (real datetimes) through build_portfolio_block into
-    build_report and checks the WHOLE object round-trips — the end-to-end check
-    task-5-6-brief.md asks for, built from real module calls rather than a
+    build_report and checks the WHOLE object round-trips — the end-to-end check,
+    built from real module calls rather than a
     hand-typed portfolio-result dict.
     """
     listing = Listing(underlying='AAA', venue='binance', wire_symbol='AAA', family='crypto',
@@ -98,7 +98,7 @@ def test_portfolio_block_from_a_real_run_portfolio_round_trips_with_datetime_tim
     assert decoded['portfolio']['trades'][0]['time'] == t0.isoformat()
     assert decoded['portfolio']['trades'][0]['exit_time'] == t1.isoformat()
     assert decoded['portfolio']['trades'][0]['symbol'] == 'AAA'
-    # I4: equity_curve is seeded with {t0, INITIAL_DEPOSIT} (a curve, not a delta
+    # equity_curve is seeded with {t0, INITIAL_DEPOSIT} (a curve, not a delta
     # list starting wherever the first trade closes) — [0] is that seed, [1] is
     # this trade's own close at t1, and both must serialize through datetime ->
     # ISO string the same way trades/rejected_signals do.
@@ -109,7 +109,7 @@ def test_portfolio_block_from_a_real_run_portfolio_round_trips_with_datetime_tim
 
 def test_portfolio_block_carries_variant_and_expressibility_v1_sl_may_gate_capital():
     """
-    I1 (task-final-wave): a portfolio JSON used to carry no `variant` at all —
+    A portfolio JSON used to carry no `variant` at all —
     "someone runs the portfolio on V3-BE1R... and the JSON is structurally
     indistinguishable from the V1-SL run" — so this pins that a V1-SL portfolio
     run's block says, in the data itself (not free-text `label`), that it IS
@@ -138,11 +138,11 @@ def test_portfolio_block_carries_variant_and_expressibility_v1_sl_may_gate_capit
 
 def test_portfolio_block_v3_be1r_may_not_gate_capital_even_though_it_ran():
     """
-    I1's exact failure scenario: EXECUTION_MODEL.md §0 says V3-BE1R (a research
+    The exact failure scenario: EXECUTION_MODEL.md §0 says V3-BE1R (a research
     variant) may not gate capital on any tier — a portfolio block built from a
     V3-BE1R run must say so itself, not rely on a reader knowing which
     --variant flag produced this file. Same _expressibility formula as
-    build_variant_entry (task-final-wave I1) — not a special case for
+    build_variant_entry — not a special case for
     portfolio blocks.
     """
     listing = Listing(underlying='AAA', venue='binance', wire_symbol='AAA', family='crypto',
@@ -167,7 +167,7 @@ def test_portfolio_block_v3_be1r_may_not_gate_capital_even_though_it_ran():
 
 def test_build_run_block_carries_variant_symbols_interval():
     """
-    I1: portfolio.py's CLI is single-variant, single-interval, over an explicit
+    portfolio.py's CLI is single-variant, single-interval, over an explicit
     --symbols list (EXECUTION_MODEL.md §5) — before this fix, build_run_block
     recorded none of the three.
     """
@@ -203,7 +203,7 @@ def test_build_report_threads_variant_symbols_interval_into_the_run_block():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# admission_order — MEDIUM (admission-findings-r1.md): this field had NO
+# admission_order — this field had NO
 # coverage at all in this file, so a future refactor that dropped it from
 # either block would emit "admission_order": null into a published report
 # with no test failing.
@@ -234,8 +234,8 @@ def test_build_report_threads_admission_order_into_the_run_block():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# registry — FIX 1 (final-review wave, 2026-09-08): the final whole-branch review
-# of Phase 4 found that nothing in the analyzer's output records which registry
+# registry (2026-09-08) — at the end of Phase 4 it
+# turned out that nothing in the analyzer's output records which registry
 # store (csv or postgres) actually served a run — harmless only because the
 # registry happens to be seeded from the same CSV it now overlays; a sweep run
 # without REGISTRY_DSN exported would otherwise produce pre-registry numbers
@@ -298,7 +298,7 @@ def test_portfolio_block_carries_the_admission_order_a_real_run_portfolio_call_u
 
 def test_build_portfolio_block_raises_if_admission_order_key_is_missing():
     """
-    MEDIUM (admission-findings-r1.md): admission_order used to be read via
+    admission_order used to be read via
     portfolio_result.get('admission_order') — forgiving of a caller missing
     the key, which means a future refactor that silently dropped the key
     from run_portfolio's return dict would emit 'admission_order': null into
@@ -319,9 +319,9 @@ def test_build_portfolio_block_raises_if_admission_order_key_is_missing():
 
 def test_portfolio_metrics_carries_data_source_venue():
     """
-    I1 (task-5-6-findings-r1.md): portfolio.metrics had no `data_source` field at
-    all — "every metrics block carries costs_modelled and data_source"
-    (task-5-6-brief.md), so a Phase 7 consumer filtering metrics blocks by
+    portfolio.metrics had no `data_source` field at
+    all — "every metrics block carries costs_modelled and data_source",
+    so a Phase 7 consumer filtering metrics blocks by
     data_source == 'venue' would silently drop the portfolio block entirely. The
     value is knowable — 'venue' by construction — because run_portfolio raises
     ProxySeriesNotAllowed on any listing that isn't costs_modelled=True with a
@@ -354,7 +354,7 @@ def test_portfolio_metrics_carries_data_source_venue():
 
 def test_infinite_profit_factor_is_sanitized_to_null_not_json_infinity():
     """
-    I2 (task-5-6-findings-r1.md): compute_stats sets profit_factor=float('inf')
+    compute_stats sets profit_factor=float('inf')
     when a variant has zero losing trades (analyze.py's compute_stats) — a
     LEGITIMATE result, not a bug, and must not become a hard write failure.
     json.dumps' default behaviour (allow_nan=True) writes the bare, non-standard
@@ -385,7 +385,7 @@ def test_infinite_profit_factor_is_sanitized_to_null_not_json_infinity():
 
 
 def test_infinite_profit_factor_in_portfolio_metrics_is_also_sanitized():
-    """Same I2 fix, through build_portfolio_block's own metrics — a real
+    """Same sanitising fix, through build_portfolio_block's own metrics — a real
     run_portfolio() call with zero losing trades hits the identical
     float('inf') profit_factor compute_stats produces for the isolated engines."""
     listing = Listing(underlying='AAA', venue='binance', wire_symbol='AAA', family='crypto',
@@ -481,7 +481,7 @@ def test_segments_discarded_and_ohlc_repairs_zero_when_guards_ran_and_found_none
 
 
 def test_segments_discarded_and_ohlc_repairs_report_a_real_nonzero_count():
-    """Not conflated with each other (task-5-6-brief.md): a series can have real
+    """Not conflated with each other: a series can have real
     repairs with zero discarded segments, or vice versa, independently."""
     dirty_report = RepairReport(bars_checked=5, bars_repaired=3, first_examples=[])
     kept = [Segment(start_idx=0, end_idx=0, start_time=datetime(2024, 1, 1), end_time=datetime(2024, 1, 1), bars=1)]
@@ -513,7 +513,7 @@ def test_git_sha_returns_none_outside_a_git_repository(tmp_path):
     Real, unmocked unavailability: `cwd` pointed at a pytest tmp_path (no .git
     ancestor — verified live: `git rev-parse HEAD` there exits 128 with "not a
     git repository" on stderr, no exception) makes git_sha() return None, never a
-    fabricated value (task-5-6-brief.md).
+    fabricated value.
     """
     assert report_json.git_sha(cwd=tmp_path) is None
 

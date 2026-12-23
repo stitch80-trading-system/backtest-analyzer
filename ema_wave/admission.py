@@ -62,8 +62,8 @@ Two different mechanisms make the two data-dependent strategies below
 `random` and `stop-distance` read no run state at all — trivially causal.
 `stop-distance` reads only the signal's own entry/stop. `random` reads a
 seed plus the contested bar's own timestamp (never a future one — see
-_random's own docstring for why the timestamp is folded in at all, HIGH 1 of
-admission-findings-r1.md). `alphabetical` reads only `cluster_id`/`symbol`,
+_random's own docstring for why the timestamp is folded in at all). `alphabetical` reads
+only `cluster_id`/`symbol`,
 known before the run even starts.
 
 ═══════════════════════════════════════════════════════════════════════════
@@ -97,8 +97,8 @@ class UnknownAdmissionOrder(Exception):
 class StopDistanceRequiresStopLoss(Exception):
     """
     Raised by run_portfolio when admission_order='stop-distance' is combined
-    with a variant whose use_sl is False (V2-NoSL) — admission-findings-r1.md
-    LOW. 'stop-distance' ranks candidates by abs(entry - sl_price) / entry,
+    with a variant whose use_sl is False (V2-NoSL). 'stop-distance' ranks candidates by
+    abs(entry - sl_price) / entry,
     but a no-stop variant never sizes or exits on that quantity at all:
     analyze.calc_position_size falls back to a flat FALLBACK_SL_PCT of entry
     when use_sl is False, ignoring sl_price entirely. Silently ranking by a
@@ -148,7 +148,7 @@ class AdmissionContext:
 
     `name`: the STRATEGIES key to dispatch to (order_candidates' own
     "selected by name" — kept on ctx rather than as a third positional
-    argument so order_candidates matches the brief's exact signature,
+    argument, which keeps the signature
     `order_candidates(candidates, ctx)`).
 
     `adx_by_symbol`: {symbol: {time: adx_value}} — the WHOLE run's ADX series
@@ -230,7 +230,7 @@ def _trailing_pf(candidates, ctx):
     """That symbol's realized profit factor over its closed trades so far in
     THIS run, descending — see the module docstring for why
     `ctx.closed_trades_by_symbol` being built incrementally is what makes this
-    causal. THREE priority groups, not two — admission-findings-r1.md LOW:
+    causal. THREE priority groups, not two:
 
       0. Qualifies (>= MIN_CLOSED_TRADES closed trades) with a FINITE PF —
          sorted best-to-worst by -pf.
@@ -281,12 +281,11 @@ def _stop_distance(candidates, ctx):
 
     Only ever reached when the run's variant has use_sl=True: run_portfolio
     raises StopDistanceRequiresStopLoss up front for admission_order=
-    'stop-distance' combined with a no-stop variant (admission-findings-r1.md
-    LOW), so this function itself carries no use_sl branch — it is simply
+    'stop-distance' combined with a no-stop variant, so this function itself carries no use_sl
+    branch — it is simply
     never called for that combination.
 
-    `close` is also checked for usability, not just `stop`
-    (admission-findings-r1.md LOW): `close <= 0` is reachable through
+    `close` is also checked for usability, not just `stop`: `close <= 0` is reachable through
     --allow-nonpositive (G1's override, dataguards.py) and would otherwise
     either raise ZeroDivisionError (close == 0) — DURING ORDERING, before
     calc_position_size ever gets a chance to reject the signal cleanly
@@ -319,14 +318,14 @@ def _random(candidates, ctx):
     order" independent of how `candidates` was built.
 
     The RNG is reseeded FRESH ON EVERY CALL, from `(ctx.seed, this bar's own
-    timestamp)` — NOT from `ctx.seed` alone (admission-findings-r1.md HIGH 1).
+    timestamp)` — NOT from `ctx.seed` alone.
     A bare `random.Random(ctx.seed)` makes the permutation a pure function of
     `(seed, n)`, applied IDENTICALLY at every admission round of the whole
     run — at n=2 (the arity that governs any max_concurrent_positions=1
     contest between exactly two candidates) that permutation is either
     [0, 1] or [1, 0], so ONE of the two candidates would win literally EVERY
     n=2 contest for the entire run, making 'random' silently identical to
-    `alphabetical` at that arity — the reviewer confirmed this bit-for-bit
+    `alphabetical` at that arity — this was confirmed bit-for-bit
     against the repo's own fixture at the default seed. Folding in the bar's
     own timestamp (already-known, already-causal — it's the contested bar
     itself, not a future one) makes the shuffle vary round to round instead

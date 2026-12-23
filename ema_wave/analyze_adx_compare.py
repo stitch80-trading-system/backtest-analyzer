@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from analyze_multi import (
     load_signals, load_candles, run_variant, compute_stats, VARIANTS, INITIAL_DEPOSIT,
-    # G3 then G1 (EXECUTION_MODEL.md §4, task-guards-findings-r1.md I1) — this
+    # G3 then G1 (EXECUTION_MODEL.md §4) — this
     # file used to call the raw, unguarded load_candles directly, so it could
     # silently compute through CL's negative April 2020 prices and Yahoo's
     # OHLC-range violations while analyze.py/analyze_multi.py both refused or
@@ -61,11 +61,11 @@ def main():
             if not candle_path.exists():
                 continue
 
-            # G3 then G1 (EXECUTION_MODEL.md §4, task-guards-findings-r1.md I1)
+            # G3 then G1 (EXECUTION_MODEL.md §4)
             # — repair_report/offending are unused here, mirroring this file's
             # existing minimal-fix scope: the guard behaviour (refuse or
-            # repair, matching analyze.py/analyze_multi.py) is what I1 asks
-            # for, not a new printed block for this file's own table format.
+            # repair, matching analyze.py/analyze_multi.py) is what is needed
+            # here, not a new printed block for this file's own table format.
             candles, _repair_report, _offending = _load_and_guard_candles(
                 candle_path, symbol, '1d', args.allow_nonpositive)
             candle_time_idx = {c['time']: i for i, c in enumerate(candles)}

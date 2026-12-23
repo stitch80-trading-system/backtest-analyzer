@@ -1,10 +1,10 @@
 """
 Tests for indicators.py — ADX, ported from the engine (AdxCalculator.kt).
-Binding spec: EXECUTION_MODEL.md §5, phase6-followups/admission-brief.md.
+Binding spec: EXECUTION_MODEL.md §5.
 
-indicators.adx_series is a MOVE, not a re-derivation (the brief is explicit:
-"do not re-derive it") — its ground truth is the engine's own stored `adx`
-column, validated exact by the brief's author (zero difference across 721
+indicators.adx_series is a MOVE, not a re-derivation (it must not be
+re-derived) — its ground truth is the engine's own stored `adx`
+column, validated exact (zero difference across 721
 bars on XYZ:GOLD, XYZ:NVDA, XYZ:CL). This file cannot re-run that validation
 (no database connection from here), so it does the next best thing: PINS the
 ported function's own output against a small, hand-constructed, deterministic
@@ -104,7 +104,7 @@ def test_adx_values_pinned_against_a_small_hard_coded_fixture():
 
 def test_adx_series_is_prefix_invariant_no_bar_ever_depends_on_a_later_one():
     """
-    HIGH 2 (admission-findings-r1.md): admission.py's 'adx' strategy depends
+    admission.py's 'adx' strategy depends
     on out[i] never depending on any bar after i — its own module docstring
     states this is WHY precomputing a symbol's whole series up front is safe.
     That property was previously only trusted via the Wilder recurrence's own
@@ -115,11 +115,11 @@ def test_adx_series_is_prefix_invariant_no_bar_ever_depends_on_a_later_one():
     must agree with index i of the value computed from the full series.
 
     This test is the reason ANY forward dependency inside adx_series itself
-    would be caught (see admission-report.md's Fix round 1 for the mutation
-    used to verify that — a synthetic one-line change inside adx_series that
+    would be caught (the mutation used to verify that was a synthetic one-line change
+    inside adx_series that
     reads one bar ahead, since the function has no such dependency today to
-    exploit). It is a DIFFERENT gap from the one HIGH 2 primarily flags,
-    which was portfolio.py's OWN WIRING around this already-causal function
+    exploit). It is a DIFFERENT gap from the one in
+    portfolio.py's OWN WIRING around this already-causal function
     (see test_admission.py's test_adx_wiring_through_run_portfolio_uses_the_
     candidates_own_bar_not_the_next_one) — this test cannot catch that one,
     since the wiring bug lives entirely in portfolio.py, not here.

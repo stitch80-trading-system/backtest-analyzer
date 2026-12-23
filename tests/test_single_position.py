@@ -20,7 +20,7 @@ def test_regression_6_2_stop_wins_over_reversal_on_same_bar():
     """
     signals = [
         signal(0, 'BUY', close=100, sl=90),
-        signal(1, 'SELL', close=93, sl=100),  # own stop must be usable too, or I2's
+        signal(1, 'SELL', close=93, sl=100),  # own stop must be usable too, or the unusable-stop
                                                # guard rejects this entry independently
                                                # of the precedence rule under test here
     ]
@@ -63,7 +63,7 @@ def test_regression_6_3_gap_fills_at_the_open_not_the_stop():
 
 def test_i4_signal_in_a_gap_not_present_in_candles_does_not_close_the_position():
     """
-    I4 (task-final-wave): a signal whose own bar is absent from `candles` (the
+    A signal whose own bar is absent from `candles` (the
     G2-segmented case — its bar fell inside a discarded gap) must NOT close
     the position at the next available bar. Before the fix,
     `c['time'] >= next_sig_time` treated the first LATER bar as if the
@@ -106,10 +106,10 @@ def test_i4_signal_in_a_gap_not_present_in_candles_does_not_close_the_position()
 
 def test_b1_signal_in_a_gap_then_a_real_signal_still_closes_the_position_there():
     """
-    B1 (task-final-wave-findings-r2.md): the I4 fix above only covers the case
+    The missing-bar fix above only covers the case
     where a missing-bar signal is the LAST signal after the entry — it never
     exercises what happens when a REAL, present-bar signal follows a missing-
-    bar one. That gap in coverage hid the actual defect I4 shipped: `next_sig_time
+    bar one. That gap in coverage hid the actual defect that fix shipped: `next_sig_time
     = signals[sig_idx + 1]['time']` is computed ONCE per position and never
     advanced, so once it latches onto a missing-bar signal's timestamp (t=2
     here), it stays stuck on that timestamp for the rest of the position's
@@ -127,7 +127,7 @@ def test_b1_signal_in_a_gap_then_a_real_signal_still_closes_the_position_there()
     later stop-out (exit_time=5) would sort BEFORE the broken BUY's still-later
     EOD exit, giving a non-monotonic `trades` list.
 
-    Mutation-verified (confirmed live by temporarily reverting to I4's original
+    Mutation-verified (confirmed live by temporarily reverting to the original
     `next_sig_time`/`==` mechanism): the BUY closes at t=6 (the series' true
     last bar) with status 'Open (EOD)' instead of t=4 'Closed by opposite
     signal' — both assertions below fail — and `trades` comes back as
@@ -137,7 +137,7 @@ def test_b1_signal_in_a_gap_then_a_real_signal_still_closes_the_position_there()
     """
     signals = [
         signal(0, 'BUY', close=100, sl=90),
-        signal(2, 'SELL', close=105, sl=120),  # t=2's own bar is MISSING (as in the I4 test above)
+        signal(2, 'SELL', close=105, sl=120),  # t=2's own bar is MISSING (as in the test above)
         signal(4, 'SELL', close=108, sl=125),  # t=4's own bar EXISTS — must close the BUY here
     ]
     candles = [
@@ -167,7 +167,7 @@ def test_b1_signal_in_a_gap_then_a_real_signal_still_closes_the_position_there()
     assert sell_trade['exit_time'] == 5
     assert sell_trade['status'] == 'Stopped out'
 
-    # The single-position invariant B1 is about: never two positions open at
+    # The single-position invariant this is about: never two positions open at
     # once (the BUY's exit must not be AFTER the SELL's own entry) ...
     assert buy_trade['exit_time'] <= sell_trade['time']
     # ... and trades come back in non-decreasing exit_time — three separate
@@ -179,8 +179,8 @@ def test_b1_signal_in_a_gap_then_a_real_signal_still_closes_the_position_there()
 
 def test_b1_all_three_engines_agree_on_the_gap_then_real_signal_fixture():
     """
-    B1 (task-final-wave-findings-r2.md): same fixture as the test directly
-    above, run through all three engines side by side — the whole point of B1
+    Same fixture as the test directly
+    above, run through all three engines side by side — the whole point
     is that these three must not disagree, and before this fix
     run_single_position was the one holdout (see the test above for why).
     """
@@ -326,7 +326,7 @@ def test_breakeven_move_then_stop_out_at_breakeven():
 
 def test_none_stop_is_skipped_and_counted_when_use_sl():
     """
-    C1 (task-4-brief.md §5): the null-stop rejection guard had zero test coverage —
+    The null-stop rejection guard had zero test coverage —
     reverting analyze.py's `calc_position_size` so a None sl_price fell through to
     FALLBACK_SL_PCT sizing left every prior test green. A signal carrying sl=None
     on a stop-using variant must be rejected outright, never resized against the
@@ -376,7 +376,7 @@ def test_pnl_is_net_of_fees_and_funding_and_equity_compounds_off_net():
     assert trade['gross_pnl'] == 400.0
     assert trade['fee_cost'] == pytest.approx(20.4)
     assert trade['funding_cost'] == pytest.approx(8240 / 8760)
-    # The identity task-4-brief.md §4 asks for, off the trade dict's own fields:
+    # The net-P&L identity, off the trade dict's own fields:
     assert trade['pnl'] == trade['gross_pnl'] - trade['fee_cost'] - trade['funding_cost']
     assert trade['pnl'] == pytest.approx(378.6593607305936)
     # Equity compounds off net, not gross (there is exactly one trade here).
@@ -385,11 +385,11 @@ def test_pnl_is_net_of_fees_and_funding_and_equity_compounds_off_net():
 
 def test_exit_time_matches_the_stop_out_bar_not_the_entry_time():
     """
-    N3 (task-5-6-findings-r2.md): run_single_position's trade dicts now carry
+    run_single_position's trade dicts now carry
     `exit_time` — the same field run_multi_position's OpenPosition and
-    portfolio.py's _PortfolioPosition already carry (C2/I5, task-5-6-
-    findings-r1.md) — so "same trade dicts the single-name engines produce"
-    (task-5-6-brief.md) holds in both directions, and a shared consumer no
+    portfolio.py's _PortfolioPosition already carry — so "same trade dicts the
+    single-name engines produce"
+    holds in both directions, and a shared consumer no
     longer needs to fall back to `t.get('exit_time', t['time'])`. Entry is at
     t=0; the position survives two quiet bars and stops out on the THIRD held
     bar (t=3) — exit_time must be that bar's own time, not the entry time.
@@ -414,7 +414,7 @@ def test_exit_time_matches_the_stop_out_bar_not_the_entry_time():
 
 
 def test_exit_time_matches_the_reversal_signal_bar_not_the_entry_time():
-    """N3: same field, via the signal-exit path rather than the stop-exit path."""
+    """Same field, via the signal-exit path rather than the stop-exit path."""
     signals = [
         signal(0, 'BUY', close=100, sl=90),
         signal(2, 'SELL', close=110, sl=120),  # reversal fires at t=2 (own sl usable, must not be skipped)
@@ -438,27 +438,27 @@ def test_exit_time_matches_the_reversal_signal_bar_not_the_entry_time():
 
 def test_exit_time_matches_the_eod_fallback_bar_not_the_entry_time():
     """
-    N3: the EOD fallback (analyze.py's post-loop `if close_price is None:`
+    The EOD fallback (analyze.py's post-loop `if close_price is None:`
     branch — close_price stays None because `range(start_idx + 1,
     len(candles))` never executes even once) uses candles[-1]['time']
     specifically, not "whatever bar the loop last visited".
 
-    M5 (task-final-wave): the fixture used to give the entry bar TWO more
+    The fixture used to give the entry bar TWO more
     candles after it, with nothing firing on either — but the loop's LAST
     iteration (the true last bar) still trips resolve_bar_exit's own
     is_last_bar rule, which returns an ExitEvent(reason='eod') and sets
     `close_price`/`exit_time` INSIDE the loop (the `else: # 'eod'` branch),
     never reaching the post-loop fallback this test claims to cover — a
     degenerate fixture in exactly the dimension it means to pin, the same
-    disease as the branch's C1/N1 defects. Fixed by giving the entry signal
+    disease as earlier defects in this code. Fixed by giving the entry signal
     NO candle after it at all: `range(start_idx + 1, 1)` is empty, so the
     loop body provably never runs, and close_price/exit_time can only come
     from the fallback.
 
     Mutation-verified: reverting to the original two-extra-bar fixture, this
     test's assertions still pass — the SAME status string and close price
-    come out of the in-loop 'eod' branch, which is exactly the false-negative
-    M5 flags. The one-bar fixture below is the version that actually
+    come out of the in-loop 'eod' branch, which is exactly the false negative
+    to avoid. The one-bar fixture below is the version that actually
     discriminates: temporarily reinstating `else: pass` in place of the
     post-loop fallback (so close_price/exit_time/status would stay
     None/None/None) breaks this version's assertions, and does NOT break the

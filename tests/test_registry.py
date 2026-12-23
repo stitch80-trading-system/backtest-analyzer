@@ -1,10 +1,10 @@
 """
 Tests for registry.lookup — the CSV- and Postgres-backed Phase 4 adapter. Binding
-spec: EXECUTION_MODEL.md §3, task-4-brief.md §1.
+spec: EXECUTION_MODEL.md §3.
 
 The positive-path resolution tests use the REAL seed CSV
 (docs/data/universe-2026-09-02.csv, resolved at its default sibling-repo path) —
-task-4-brief.md is explicit that "this mapping is verified exact and total against
+the mapping's claim is that "this mapping is verified exact and total against
 the Phase 5 coverage report", so exercising the actual seed data (rather than a
 synthetic stand-in) is the point of these tests.
 
@@ -31,7 +31,7 @@ from registry import UnknownListing, lookup
 
 # Captured at import time, before any test starts mutating os.environ['REGISTRY_DSN']
 # (see _lookup_via) — this is the DSN an operator exported in their own shell before
-# running pytest (task-4-brief.md's export recipe), pointing at the real, Task-3-seeded
+# running pytest (an `export REGISTRY_DSN=...`), pointing at the real, seeded
 # trading_data database. None if they didn't; tests that need it skip via _lookup_via
 # rather than failing outright.
 POSTGRES_TEST_DSN = os.environ.get('REGISTRY_DSN')
@@ -80,7 +80,7 @@ def _lookup_via(store, symbol, data_source, dsn=None):
             os.environ.pop('TRADING_REGISTRY_CSV', None)
             resolved_dsn = dsn if dsn is not None else POSTGRES_TEST_DSN
             if resolved_dsn is None:
-                pytest.skip('REGISTRY_DSN not set -- see task-4-brief.md for the export recipe')
+                pytest.skip('REGISTRY_DSN not set -- export it to run the Postgres tests')
             os.environ['REGISTRY_DSN'] = resolved_dsn
 
             if resolved_dsn == EMPTY_DB_DSN:
@@ -155,7 +155,7 @@ def test_proxy_symbol_resolves_to_synthetic_yahoo_listing():
 
 def test_dual_listing_trap_usdt_and_bare_resolve_to_different_listings():
     """
-    The test that pins the whole mapping (task-4-brief.md §1): BTCUSDT and BTC
+    The test that pins the whole mapping: BTCUSDT and BTC
     both carry wire_symbol 'BTC' in the registry, under DIFFERENT venues with
     DIFFERENT fees. Matching on wire_symbol alone (ignoring the USDT suffix on the
     SYMBOL) would silently pick the wrong venue's fees for one of them.
@@ -181,7 +181,7 @@ def test_unrecognised_data_source_raises_unknown_listing():
         lookup('BTCUSDT', 'not-a-real-data-source')
 
 
-# ── data_source_for_venue (task-11-brief.md m-2: the single source of ─────
+# ── data_source_for_venue (the single source of ─────
 # ── truth for 'venue' vs 'proxy', shared by run_sweep.py and sweep._row) ──
 
 def test_data_source_for_venue_yahoo_is_proxy():
@@ -220,9 +220,9 @@ def test_missing_csv_raises_with_resolved_path_in_message(monkeypatch):
 
 def test_missing_csv_with_relative_override_reports_resolved_absolute_path(monkeypatch):
     """
-    M1 (task-4-findings-r1.md): a RELATIVE TRADING_REGISTRY_CSV must still report
+    A RELATIVE TRADING_REGISTRY_CSV must still report
     the RESOLVED (absolute) path in the FileNotFoundError, not the relative string
-    as typed — brief §1 asks for the resolved path. Before the fix, `_csv_path()`
+    as typed — the resolved path is what is wanted. Before the fix, `_csv_path()`
     returned `Path(override)` unresolved, so this exact case printed the relative
     string verbatim.
     """
@@ -237,8 +237,8 @@ def test_missing_csv_with_relative_override_reports_resolved_absolute_path(monke
 
 def test_lookup_raises_when_more_than_one_row_matches(monkeypatch, tmp_path):
     """
-    M2 (task-4-findings-r1.md): today's seed file has no duplicate (venue,
-    wire_symbol) pairs (verified by inspection, per task-4-brief.md), but lookup
+    today's seed file has no duplicate (venue,
+    wire_symbol) pairs (verified by inspection) but lookup
     must not silently return the first of several if a regenerated seed or Phase
     4's swap ever introduces one. Build a synthetic CSV with a genuine duplicate
     (venue=Binance, wire_symbol=BTC twice) and assert it raises rather than
@@ -299,7 +299,7 @@ def test_store_selection_defaults_to_csv_when_no_dsn_is_set(monkeypatch):
     assert isinstance(registry._store(), registry_store.CsvStore)
 
 
-# --- FIX 1 (final-review wave): store_provenance() — "nothing in the analyzer's
+# --- store_provenance() — "nothing in the analyzer's
 # output records which store was used". Two tests, one per store, deliberately
 # NOT collapsed into one parametrized test the way
 # test_both_stores_agree_on_every_venue_symbol is above: that test's assertion
@@ -340,7 +340,7 @@ def test_store_provenance_reports_postgres_store_and_active_version_id(monkeypat
     REGISTRY_DSN, same convention as the other real-Postgres tests above.
     """
     if POSTGRES_TEST_DSN is None:
-        pytest.skip('REGISTRY_DSN not set -- see task-4-brief.md for the export recipe')
+        pytest.skip('REGISTRY_DSN not set -- export it to run the Postgres tests')
     monkeypatch.delenv('TRADING_REGISTRY_CSV', raising=False)
     monkeypatch.setenv('REGISTRY_DSN', POSTGRES_TEST_DSN)
 
@@ -352,9 +352,9 @@ def test_store_provenance_reports_postgres_store_and_active_version_id(monkeypat
     assert provenance['universe_version_id'] > 0
 
 
-# --- Fix round 1: psycopg2 must be a lazy dependency of PostgresStore only ---
+# --- psycopg2 must be a lazy dependency of PostgresStore only ---
 #
-# task-4-findings-r1.md's Important finding: registry.py:22 does `import
+# registry.py does `import
 # registry_store` unconditionally, and registry_store.py used to `import
 # psycopg2` at module level -- so `import registry` failed outright with
 # psycopg2 absent, breaking the CSV-only path this module's own docstring

@@ -2,7 +2,7 @@
 """
 Registry adapter — EMA Wave backtest.
 
-Binding spec: EXECUTION_MODEL.md §3. Phase 4 (task-4-brief.md) swapped the backing
+Binding spec: EXECUTION_MODEL.md §3. Phase 4 swapped the backing
 store: lookup() now reads the live instrument registry — Task 2's schema, Task 3's
 seeded Postgres data, via `active_universe` — through registry_store.PostgresStore
 whenever REGISTRY_DSN is set, and falls back to the seed CSV
@@ -71,7 +71,7 @@ def _store() -> registry_store.Store:
 def store_provenance() -> dict:
     """
     Which store served this run, and enough to tell two runs apart when they
-    didn't (final-review-wave FIX 1: "nothing in the analyzer's output records
+    didn't ("nothing in the analyzer's output records
     which store was used"). Harmless while the registry is seeded from the same
     CSV it now overlays — but the moment a screener writes a second universe
     version, or a single fee is edited in Postgres, a sweep run without
@@ -111,7 +111,7 @@ def store_provenance() -> dict:
 
 def _row_to_listing(row) -> Listing:
     """
-    Row -> Listing field mapping, per task-4-brief.md §1, exactly. `row` comes
+    Row -> Listing field mapping, exactly. `row` comes
     from either store's rows() (registry_store.py) — both shaped with the same
     keys, so this is the one place that reads them regardless of which store
     produced the row.
@@ -137,7 +137,7 @@ def data_source_for_venue(venue: str) -> str:
     """
     'proxy' for yahoo (Tier B/C stand-ins carrying no real costs), 'venue'
     otherwise (binance/hyperliquid) -- the single source of truth for this
-    classification (task-11-brief.md m-2).
+    classification.
 
     Before this function existed, the same rule was written independently in
     two places: devops/scripts/run_sweep.py's own data_source_for_venue(venue)
@@ -155,8 +155,8 @@ def data_source_for_venue(venue: str) -> str:
 
 def lookup(symbol: str, data_source: str) -> Listing:
     """
-    Resolve (symbol, data_source) to a Listing (EXECUTION_MODEL.md §3, task-4-brief.md
-    §1). This mapping is verified exact and total against the 94-row registry and the
+    Resolve (symbol, data_source) to a Listing (EXECUTION_MODEL.md §3). This mapping is
+    verified exact and total against the 94-row registry and the
     Phase 5 coverage report — all 94 venue series resolve, all 94 registry rows are
     used, zero unmatched:
 
@@ -189,13 +189,13 @@ def lookup(symbol: str, data_source: str) -> Listing:
     default.
 
     A (venue, wire_symbol) pair matching MORE than one row also raises
-    UnknownListing (task-4-findings-r1.md M2), rather than silently returning the
+    UnknownListing, rather than silently returning the
     first match — today's seed data carries no duplicates, but a regenerated seed
     could introduce one, and a lookup that picked an arbitrary row would be as
     wrong as one that picked the wrong venue outright. This check lives here,
     not in either store, so both stores are held to the same rule.
 
-    Phase 4 (task-4-brief.md): the backing store is CsvStore or PostgresStore
+    Phase 4: the backing store is CsvStore or PostgresStore
     (registry_store.py), chosen by _store(). CsvStore's wire_symbol column holds
     the seed file's short reference ticker (BTC); PostgresStore matches on
     storage_symbol, which already carries the full symbol (BTCUSDT) and needs no

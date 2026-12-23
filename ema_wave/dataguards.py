@@ -109,7 +109,7 @@ def _segment_from_indices(candles, start_idx, end_idx):
 def resolve_max_gap_intervals(max_gap_intervals, data_source, interval):
     """
     The gap tolerance `segment_series` actually uses, in units of the series'
-    own bar duration (EXECUTION_MODEL.md §4, task-guards-findings-r1.md C1).
+    own bar duration (EXECUTION_MODEL.md §4).
 
     An explicitly passed `max_gap_intervals` always wins, unconditionally —
     callers (main()'s `--max-gap-intervals`, or a future caller that knows
@@ -129,8 +129,8 @@ def resolve_max_gap_intervals(max_gap_intervals, data_source, interval):
         line, with `--segment longest` then quietly running a few months of a
         decade of history.
       - `data_source='proxy'`, any other interval: 3. No evidence yet motivates
-        widening this case, and task-guards-brief.md is explicit: do not build
-        a holiday calendar to guess one — that is Phase 7 scope, if ever.
+        widening this case, and no holiday
+        calendar is built to guess one — that is Phase 7 scope, if ever.
 
     This function only makes the number explicit, source-aware, and auditable:
     callers print exactly what it resolved to (see analyze._data_quality_block)
@@ -154,7 +154,7 @@ def segment_series(candles, interval, max_gap_intervals=None, data_source='venue
     The tolerance is `max_gap_intervals` interval-durations. When
     `max_gap_intervals` is None (the default), it is resolved from
     `data_source` and `interval` by `resolve_max_gap_intervals` — see that
-    function for the full reasoning (task-guards-findings-r1.md C1). An
+    function for the full reasoning. An
     explicitly passed `max_gap_intervals` always wins over the resolved
     default.
 
@@ -169,7 +169,7 @@ def segment_series(candles, interval, max_gap_intervals=None, data_source='venue
     not a special case: the loop below simply never finds a gap to split on.
 
     `candles` must already be in strictly chronological order
-    (task-guards-findings-r1.md M3) — `load_candles` does not sort or
+    — `load_candles` does not sort or
     de-duplicate, and an out-of-order or duplicated timestamp would otherwise
     produce a `gap_hours <= 0` that never splits, silently spanning whatever
     the disorder was hiding. Raises ValueError the first time a bar's

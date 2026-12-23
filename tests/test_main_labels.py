@@ -1,14 +1,13 @@
 """
 Tests for the symbol-parameterized data paths, labels and output filenames
-main() uses (task-4-findings-r1.md I1), and the NetFunding$ cost-table header
-(task-4-findings-r1.md M4).
+main() uses, and the NetFunding$ cost-table header.
 
-These exercise the small pure helpers I1/M4 factored out of main() and the
+These exercise the small pure helpers factored out of main() and the
 chart-plotting functions directly — never main() itself. main() writes to
 paths derived from `Path(__file__).parent` (the real ema_wave/ directory) with
-no way to redirect it, and the dispatch for this fix round is explicit that
-main() must not be invoked; every helper below is callable (and, for the
-plot_* functions, fully runnable against a tmp_path chart_dir) without it.
+no way to redirect it, and main() must not be invoked in a test; every helper
+below is callable (and, for the plot_* functions, fully runnable against a
+tmp_path chart_dir) without it.
 """
 
 import csv
@@ -50,13 +49,13 @@ def _point(time, equity, exit_time=None):
     Minimal trade-shaped dict carrying only what the chart functions read.
     `exit_time` defaults to `time` (entry order == exit order) so existing
     callers that don't care about the entry/exit distinction are unaffected;
-    pass it explicitly to build the overlapping-position shape N2 is about.
+    pass it explicitly to build the overlapping-position shape the exit-time tests are about.
     """
     return {'time': time, 'exit_time': exit_time if exit_time is not None else time, 'equity': equity}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _symbol_banner / _symbol_interval_title (I1 — the five hardcoded labels)
+# _symbol_banner / _symbol_interval_title (the five hardcoded labels)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_symbol_banner_uses_the_given_symbol_not_btcusdt():
@@ -80,12 +79,12 @@ def test_symbol_interval_title_matches_original_wording_for_btcusdt():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _cost_table_header (M4)
+# _cost_table_header
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_cost_table_header_labels_funding_as_net_not_total():
     """
-    M4 (task-4-findings-r1.md): the funding column must read 'NetFunding$', not
+    The funding column must read 'NetFunding$', not
     'TotalFunding$' — total_funding nets longs' payments against shorts' credits,
     so printing it as a total misrepresents it as funding drag.
     """
@@ -96,7 +95,7 @@ def test_cost_table_header_labels_funding_as_net_not_total():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _resolve_data_paths (I1 — the actual bug: --symbol selected fees but not data)
+# _resolve_data_paths (the actual bug: --symbol selected fees but not data)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_resolve_data_paths_btcusdt_uses_legacy_generic_filenames(tmp_path):
@@ -115,7 +114,7 @@ def test_resolve_data_paths_other_symbol_uses_symbol_parameterized_filenames(tmp
 
 def test_resolve_data_paths_two_symbols_never_resolve_to_the_same_file(tmp_path):
     """
-    The literal I1 defect: --symbol ETHUSDT must never resolve to the same file
+    The literal defect: --symbol ETHUSDT must never resolve to the same file
     --symbol BTCUSDT does (which is exactly what let ETH's fees get applied to
     BTC's price series), for either signals or candles, at either interval.
     """
@@ -127,7 +126,7 @@ def test_resolve_data_paths_two_symbols_never_resolve_to_the_same_file(tmp_path)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _require_data_files (I1 — hard error instead of continue-skipping)
+# _require_data_files (hard error instead of continue-skipping)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_require_data_files_raises_when_signals_file_missing(tmp_path):
@@ -158,7 +157,7 @@ def test_require_data_files_does_not_raise_when_both_present(tmp_path):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _results_filename / _equity_filename (I1 — output filenames can't collide either)
+# _results_filename / _equity_filename (output filenames can't collide either)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_results_filename_includes_symbol():
@@ -181,7 +180,7 @@ def test_equity_filename_two_symbols_never_collide():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Chart-plotting functions: symbol threaded into both filename and title (I1)
+# Chart-plotting functions: symbol threaded into both filename and title
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_plot_signal_distribution_filename_includes_symbol(tmp_path):
@@ -228,7 +227,7 @@ def test_plot_functions_two_symbols_write_different_files(tmp_path):
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # _equity_curve_xy / write_equity_csv / plot_* key off exit_time, never the
-# entry `time` (task-5-6-findings-r2.md N2 — needs N3, run_single_position's
+# entry `time` (run_single_position's
 # trade dicts now carrying exit_time too)
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -238,13 +237,13 @@ def test_equity_curve_xy_empty_trades_returns_empty_arrays():
 
 def test_equity_curve_xy_keys_points_off_exit_time_not_entry_time():
     """
-    Reproduces the exact defect on the C2 overlapping-position shape
+    Reproduces the exact defect on the overlapping-position shape
     (test_multi_position.py's test_compute_stats_reads_honest_exit_chronology_
     not_entry_chronology): B enters SECOND (t=2) but exits FIRST (t=3); A
     enters FIRST (t=0) but exits LAST (t=4). `trades` arrives already
-    exit-time-sorted (every engine sorts before returning, C1/C2), so B
+    exit-time-sorted (every engine sorts before returning), so B
     precedes A in the list. Keying off entry `time` produces [2, 2, 0] — the
-    exact non-monotonic array task-5-6-findings-r2.md's own repro shows
+    exact non-monotonic array a reproduction of the bug showed
     ("plot x (entry times): [2, 2, 0] monotonic: False"); this fix produces
     [2, 3, 4], monotonic throughout.
     """
@@ -278,14 +277,14 @@ def test_equity_curve_xy_seed_uses_first_trades_own_entry_time_not_exit_time():
 
 def test_write_equity_csv_keys_time_column_off_exit_time_not_entry_time(tmp_path):
     """
-    Same defect, same fix, for the CSV writer — reuses the C2 shape from the
+    Same defect, same fix, for the CSV writer — reuses the shape from the
     _equity_curve_xy tests above with real datetime `time`/`exit_time` values
     (write_equity_csv calls .strftime() on them, unlike the plain-int fixtures
     ordering tests elsewhere use). B enters SECOND but exits FIRST; A enters
     FIRST but exits LAST; `trades` arrives already exit-time-sorted. Each
     row's Time column must be that trade's OWN exit_time, not its entry time
     — which would read t1 (between the seed row's t1 and A's own t0),
-    breaking the column's monotonicity exactly as the finding's repro shows.
+    breaking the column's monotonicity exactly as the original bug did.
     """
     t0, t1, t2, t3 = (datetime(2024, 1, 1), datetime(2024, 1, 2),
                       datetime(2024, 1, 3), datetime(2024, 1, 4))
@@ -337,7 +336,7 @@ def _capture_plotted_x(monkeypatch):
 
 def test_plot_equity_curves_plots_exit_time_not_entry_time(tmp_path, monkeypatch):
     """
-    N2 end-to-end: proves the data actually handed to ax.plot() — not just
+    End-to-end: proves the data actually handed to ax.plot() — not just
     the extracted _equity_curve_xy helper in isolation — uses exit_time. Same
     overlapping-position shape as the _equity_curve_xy tests above.
     """
@@ -350,7 +349,7 @@ def test_plot_equity_curves_plots_exit_time_not_entry_time(tmp_path, monkeypatch
 
 
 def test_plot_equity_start_points_plots_exit_time_not_entry_time(tmp_path, monkeypatch):
-    """N2 end-to-end, same shape, for plot_equity_start_points."""
+    """End-to-end, same shape, for plot_equity_start_points."""
     captured = _capture_plotted_x(monkeypatch)
     trades_by_start = {2020: [_point(2, 99_000.0, exit_time=3), _point(0, 101_000.0, exit_time=4)]}
 
@@ -360,11 +359,11 @@ def test_plot_equity_start_points_plots_exit_time_not_entry_time(tmp_path, monke
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _load_and_guard_candles (task 6.G — G3 then G1 wired around load_candles)
+# _load_and_guard_candles (G3 then G1 wired around load_candles)
 # ═══════════════════════════════════════════════════════════════════════════════
 # A new function rather than a change to load_candles's own signature: load_candles
-# is also imported, unguarded, by analyze_adx_compare.py (out of task 6.G's scope),
-# and task 6.4's re-review explicitly checked that file for signature drift.
+# is also imported, unguarded, by analyze_adx_compare.py and that file must not see
+# signature drift.
 
 def _write_candles_csv(path, rows):
     """rows: iterable of (time_str, open, high, low, close)."""
@@ -449,7 +448,7 @@ def test_load_and_guard_candles_runs_repair_before_returning_even_when_allow_non
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _select_segments (task 6.G — G2's CLI-facing selection)
+# _select_segments (G2's CLI-facing selection)
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _seg(start_idx, end_idx, bars):
@@ -485,14 +484,13 @@ def test_select_segments_unknown_mode_raises_value_error():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _data_quality_block (task 6.G, extended by task-guards-findings-r1.md C1/I2/I3
-# — printed once per (symbol, interval) in main(), and unconditionally in
-# analyze_multi.py's main() too)
+# _data_quality_block — printed once per (symbol, interval) in main(), and
+# unconditionally in analyze_multi.py's main() too
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_data_quality_block_clean_series_matches_the_spec_format(tmp_path):
-    """Pins the format from task-guards-brief.md's G3 section, extended per C1
-    to also carry the resolved gap tolerance that produced `segments`:
+    """Pins the format of the G3 report, extended to also carry the resolved gap
+    tolerance that produced `segments`:
     '  Data quality — <symbol> <interval>:' then a 'bars: N   OHLC repairs: N
     segments: N (max_gap_intervals=M, data_source=D)   using: <start> -> <end>
     (N bars)' line, with no discarded line at all when nothing was discarded
@@ -565,7 +563,7 @@ def test_data_quality_block_all_segments_running_shows_no_discards():
 
 
 def test_data_quality_block_prints_resolved_proxy_tolerance_not_the_venue_default():
-    """C1: the whole point is that the resolved number is visible and can
+    """The whole point is that the resolved number is visible and can
     differ from the unconditional-3 default — printed here as 5 for a proxy
     1d series, not silently 3."""
     candles = [bar(datetime(2024, 1, 1) + timedelta(days=i), 10, 11, 9, 10) for i in range(3)]
@@ -581,8 +579,7 @@ def test_data_quality_block_prints_resolved_proxy_tolerance_not_the_venue_defaul
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _data_quality_block — I2 (non-positive bars surfaced) / I3 (no-segments variant,
-# analyze_multi.py's call)
+# _data_quality_block — non-positive bars surfaced, and the no-segments variant
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_data_quality_block_omits_non_positive_line_when_offending_is_empty():
@@ -595,7 +592,7 @@ def test_data_quality_block_omits_non_positive_line_when_offending_is_empty():
 
 
 def test_data_quality_block_reports_non_positive_count_when_offending_present():
-    """I2: --allow-nonpositive's override used to leave no trace in the printed
+    """--allow-nonpositive's override used to leave no trace in the printed
     output — a wall of downstream 'skipped (unusable stop)' read as a strategy
     result rather than a waived data refusal. The count must be visible and
     explicitly marked '(allowed)', since offending is only ever non-empty when
@@ -610,8 +607,7 @@ def test_data_quality_block_reports_non_positive_count_when_offending_present():
 
 
 def test_data_quality_block_without_segments_omits_all_segment_related_lines():
-    """I3: analyze_multi.py's call — G2 is not wired into that file, so
-    `segments` is None. The block must still print (unconditionally, per I3),
+    """A call without segments: the block must still print (unconditionally),
     with only the bars/repairs (and non-positive, if any) lines — no
     'segments:'/'using:'/'discarded:' content, since none of that was computed."""
     candles = [bar(datetime(2024, 1, 1), 10, 11, 9, 10)]
@@ -640,7 +636,7 @@ def test_data_quality_block_without_segments_still_reports_non_positive():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _segment_label (reviewer's "cannot verify" note — --segment all's per-segment
+# _segment_label (--segment all's per-segment
 # filename disambiguation, extracted out of main() so it is directly testable)
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -669,7 +665,7 @@ def test_segment_label_multi_segment_labels_never_collide():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# _segment_signal_counts (task-guards-findings-r1.md I4 — out-of-segment signals
+# _segment_signal_counts (out-of-segment signals
 # counted and printed, not silently dropped)
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -684,7 +680,7 @@ def test_segment_signal_counts_all_signals_in_segment():
 
 
 def test_segment_signal_counts_some_signals_out_of_segment():
-    """The I4 failure scenario: a segment covering only times {2, 3} but signals
+    """The failure scenario: a segment covering only times {2, 3} but signals
     also exist at times 0 and 1 (inside a discarded span)."""
     seg_candle_time_idx = {2: 0, 3: 1}
     signals = [signal(0, 'BUY', close=100), signal(1, 'SELL', close=90), signal(2, 'BUY', close=95)]
@@ -707,7 +703,7 @@ def test_segment_signal_counts_sum_to_total_signals():
 # ═══════════════════════════════════════════════════════════════════════════════
 # _build_series_report_entry (task 6.6, EXECUTION_MODEL.md §6) — the --json-out
 # wiring extracted out of main() itself, which nothing may invoke
-# (task-5-6-brief.md's hard constraint on regenerating the ~150 git-ignored
+# (it regenerates the ~150 git-ignored
 # CSV/PNG artifacts). Same reasoning as every other test in this file: exercise
 # the small pure function main() calls, never main() itself.
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -763,7 +759,7 @@ def test_build_series_report_entry_wires_variant_stats_and_data_quality_together
 
 def test_build_series_report_entry_skipped_unusable_stop_is_v1_sl_specifically():
     """
-    task-5-6-brief.md: series-level skipped_unusable_stop is V1-SL's count, not
+    series-level skipped_unusable_stop is V1-SL's count, not
     some other variant's — swapping which variant carries the larger number must
     change the result, proving it isn't reading total/max/whichever-is-first.
     """
@@ -802,7 +798,7 @@ def test_build_series_report_entry_segments_discarded_null_when_guards_not_passe
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# M3 (task-final-wave): main()'s --json-out call site passes _segment_label's
+# main()'s --json-out call site passes _segment_label's
 # result, not the bare symbol, so two segments never collide on (symbol,
 # interval) in series[] — main() itself may not be invoked, so this reproduces
 # the exact composition main()'s loop now performs per segment.
@@ -846,11 +842,11 @@ def test_build_series_report_entry_with_segment_label_disambiguates_across_segme
 
 def test_build_series_report_entry_tier_lookup_uses_the_real_symbol_not_the_segment_label(monkeypatch):
     """
-    B2 (task-final-wave-findings-r2.md): under --segment all, `symbol` here is
-    `symbol_label` (M3, above — 'BTCUSDT_seg2'-shaped), which has no row in the
+    Under --segment all, `symbol` here is
+    `symbol_label` (see above — 'BTCUSDT_seg2'-shaped), which has no row in the
     coverage CSV and used to be what tier lookup keyed on too, silently
     returning None for every segment past the first. portfolio.py's own tier
-    lookup (_load_portfolio_series, portfolio.py:681) already keys on the real
+    lookup (in _load_portfolio_series) already keys on the real
     symbol; `series[].tier` is one JSON field two producers must not disagree
     on. Faking `report_json.lookup_tier` itself (rather than pointing it at a
     fixture CSV via its own `csv_path` kwarg, which this call site never
@@ -874,7 +870,7 @@ def test_build_series_report_entry_tier_lookup_uses_the_real_symbol_not_the_segm
         repair_report, segments, segments, {'V1-SL': 0},
     )
 
-    assert entry['symbol'] == 'BTCUSDT_seg2'  # unchanged: still the disambiguating label (M3)
+    assert entry['symbol'] == 'BTCUSDT_seg2'  # unchanged: still the disambiguating label
     assert entry['tier'] == 'A'               # looked up by the REAL symbol, not the label
     assert seen_symbols == ['BTCUSDT']        # lookup_tier was never asked about the segment label
 
@@ -882,7 +878,7 @@ def test_build_series_report_entry_tier_lookup_uses_the_real_symbol_not_the_segm
 def test_build_series_report_entry_single_segment_keeps_the_bare_symbol():
     """Guard against a fix that's too aggressive: the common case — one
     segment, no gap — must stay byte-identical to the bare symbol, so every
-    published (single-segment) report is unaffected by M3's fix."""
+    published (single-segment) report is unaffected by that fix."""
     candles = [bar(datetime(2024, 1, 1) + timedelta(hours=4 * i), 10, 11, 9, 10) for i in range(3)]
     repair_report = RepairReport(bars_checked=3, bars_repaired=0, first_examples=[])
     segments = segment_series(candles, '4h', data_source='venue')
@@ -897,7 +893,7 @@ def test_build_series_report_entry_single_segment_keeps_the_bare_symbol():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# write_trades_csv cost columns (graduated fix, task-final-wave)
+# write_trades_csv cost columns
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_write_trades_csv_includes_gross_fee_and_funding_columns(tmp_path):

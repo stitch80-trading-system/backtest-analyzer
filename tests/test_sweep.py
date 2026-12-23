@@ -5,8 +5,8 @@ Each replay export is one (filter, entry-subset) pair. This module expands it
 across the two free dimensions -- 6 exit variants and 3 stop strategies -- and
 three evaluation windows, which is why 89 replays yield ~360,000 rows.
 
-Task 11's overrides (task-11-brief.md's override list, task-11-report.md) change
-two things from the brief's own literal sample code:
+Task 11's implementation differs from the sample code in the Phase 7 plan in
+two ways:
 
   1. sweep_one/_row take a `tier` argument, and may_gate_capital/capital_eligible
      follow the registry's own formula (tier == 'A' AND costs_modelled), not
@@ -36,8 +36,8 @@ CDL_HEADER = 'open_time,open,high,low,close\n'
 def paths(tmp_path):
     # Space-separated, '+00' offset -- what analyze.parse_time actually accepts
     # (it tries '%Y-%m-%d %H:%M:%S+00' first) and exactly what the real
-    # /tmp/p7-exports/*/signals.csv and candles/*.csv files carry (verified
-    # against the Phase 7 export: '2024-01-15 00:00:00+00'). The brief's own
+    # Phase 7 export's signals and candles CSVs carry (verified against that
+    # export: '2024-01-15 00:00:00+00'). The plan's
     # sample fixture used ISO 'T'-separated timestamps
     # ('2024-01-02T00:00:00+00:00'), which parse_time cannot parse at all (none
     # of its three formats contain a literal 'T') -- a fixture bug independent
@@ -105,10 +105,10 @@ def test_signals_count_is_signals_not_trades(paths):
 
 def test_signals_count_is_scoped_to_its_own_window(tmp_path):
     """
-    Task 11 IMPORTANT finding: before this fix, every window row (train/test/
+    Before this fix, every window row (train/test/
     full alike) was stamped with len(signals) -- the export's WHOLE signal
     count -- so a thin test window read as if it had the same sample size as
-    train and full. A live example the brief cites: BTCUSDT 1d, ADX,
+    train and full. A live example: BTCUSDT 1d, ADX,
     'E,M,R' showed signals=56 on ALL THREE windows even though only 6 trades
     ever happened in 'test'.
 
@@ -184,7 +184,7 @@ def test_tier_is_carried_onto_every_row(paths):
 
 def test_data_source_follows_listing_venue_not_costs_modelled(paths):
     """
-    Task 11 minor m-2: _row used to compute 'data_source' from
+    _row used to compute 'data_source' from
     listing.costs_modelled ('venue' if True else 'proxy') -- a rule that only
     ever agreed with registry.data_source_for_venue(listing.venue) because
     registry.lookup() hard-wires costs_modelled consistently with venue on
