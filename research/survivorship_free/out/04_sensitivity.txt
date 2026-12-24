@@ -1,0 +1,30 @@
+primary (reference): coins ever admitted 686, mean admitted/day 134.9 | Sharpe EMA Wave 0.42, naive avg 0.55, B&H EW 0.41
+S1 no volume threshold: coins ever admitted 816, mean admitted/day 216.3 | Sharpe EMA Wave 0.42, naive avg 0.48, B&H EW 0.44
+S2 top 50 by 30d volume: coins ever admitted 426, mean admitted/day 46.3 | Sharpe EMA Wave 0.45, naive avg 0.44, B&H EW 0.35
+S3 flat 7.4% funding: coins ever admitted 686, mean admitted/day 134.9 | Sharpe EMA Wave 0.57, naive avg 0.70, B&H EW 0.37
+S4 +5bps slippage/side: coins ever admitted 686, mean admitted/day 134.9 | Sharpe EMA Wave 0.38, naive avg 0.49, B&H EW 0.40
+S5a survivors (listed 2026-11): coins ever admitted 553, mean admitted/day 112.0 | Sharpe EMA Wave 0.48, naive avg 0.57, B&H EW 0.46
+S5b delisted: coins ever admitted 133, mean admitted/day 23.2 | Sharpe EMA Wave 0.08, naive avg 0.20, B&H EW -0.19
+
+== S5 equal-weight buy-and-hold (admitted coins, daily rebalanced, costs and funding), 2020-03-01..2026-11-30
+primary (reference)              Sharpe +0.41 | total return -8.7% | CAGR -1.3% | MaxDD -92.5% | ann.vol 83% | ann.mean +33.9%
+   Sharpe by year {2020: 1.21, 2021: 1.96, 2022: -1.19, 2023: 1.52, 2024: 0.46, 2025: -0.93, 2026: -0.08}
+S5a survivors (listed 2026-11)   Sharpe +0.46 | total return +23.4% | CAGR +3.2% | MaxDD -91.2% | ann.vol 82% | ann.mean +37.8%
+   Sharpe by year {2020: 1.35, 2021: 2.01, 2022: -1.14, 2023: 1.48, 2024: 0.56, 2025: -0.93, 2026: 0.01}
+S5b delisted                     Sharpe -0.19 | total return -99.0% | CAGR -49.8% | MaxDD -99.8% | ann.vol 98% | ann.mean -18.9%
+   Sharpe by year {2020: -0.16, 2021: 1.78, 2022: -1.29, 2023: 1.59, 2024: 0.01, 2025: -0.89, 2026: -2.26}
+
+== S6 slice after 2026-09-06 (small sample: days 85 , trades 440 , entry months 3 ; T2 from so few month blocks is not meaningful)
+trades still open at data end 94 | mean R 0.185 | PF CI [1.007, 2.331]
+daily Sharpe after 2026-09-06: {'EMA Wave (shipped)': 1.19, 'EMA Wave long only': -0.74, 'EMA Wave short only': 3.27, 'Buy&hold EW': -1.63, 'TSMOM 30d L/S': 2.5, 'TSMOM 90d L/S': -2.17, 'SMA50 L/S': 2.69, 'SMA100 L/S': 0.89, 'SMA200 L/S': -0.03, 'EMA8/21 cross L/S': 2.53, 'Donchian20 L/S': 1.7} naive trend avg 1.61 | SE of annual Sharpe 2.07
+
+== Table
+                 specification  trades mean R PF(R)    T1    T2    T3
+           primary (reference)   10005 +0.082 1.138 -0.49 0.897 0.927
+        S1 no volume threshold   15675 +0.081 1.131 -0.44 0.904 0.886
+       S2 top 50 by 30d volume    3443 +0.125 1.212  0.08 0.959 0.930
+          S3 flat 7.4% funding   10005 +0.107 1.179 -0.32 0.927 0.957
+        S4 +5bps slippage/side   10005 +0.074 1.122 -0.43 0.885 0.914
+S5a survivors (listed 2026-11)    8321 +0.094 1.158 -0.34 0.907 0.938
+                  S5b delisted    1684 +0.022 1.037 -0.05 0.786 0.877
+   S6 after 2026-09-06 (slice)     440 +0.185 1.314  0.91 1.007 1.056

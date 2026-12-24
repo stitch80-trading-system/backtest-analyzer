@@ -1,0 +1,36 @@
+== (a) primary specification with zero-volume placeholder bars kept (not the primary)
+trades=10018 meanR=0.078 PF=1.130 T1=-0.549 T2=0.896 T3=0.921 | Sharpe EMA Wave 0.4
+AS-DOWNLOADED: T1=-0.55 T2=0.896 T3=0.921 => FAIL
+
+== (b) checks on the primary trades (traded bars)
+end-of-series exits, open at data end 2026-11-30: n=95 mean R +2.128 sum +202.2
+end-of-series exits, coin stopped trading: n=22 mean R +2.811 sum +61.8
+end-of-series exits, closed by a >3-day hole in the series: n=39 mean R +1.740 sum +67.8
+t1
+2022-02-25    32
+2022-08-09     1
+2024-04-01     1
+2022-11-29     1
+2022-06-10     1
+2025-01-31     1
+
+trades holding across a >4x / <0.2x daily close move inside a segment:
+  symbol   move_day  ratio      entry  side  why     R
+ARIAUSDT 2026-04-14 0.1489 2026-04-09     1 stop -0.90
+DEXEUSDT 2026-07-21 0.1637 2026-06-13     1 stop -0.97
+DOGEUSDT 2021-01-28 4.8981 2021-01-21     1 same 14.21
+HIFIUSDT 2025-09-12 5.4030 2025-09-11    -1 stop -0.96
+   HUSDT 2026-06-08 0.1058 2026-05-22     1 stop -1.23
+ JCTUSDT 2026-11-08 4.0307 2026-11-03     1  eod -0.93
+ NFPUSDT 2026-07-01 5.2897 2026-05-12    -1 stop -2.28
+  OMUSDT 2025-04-13 0.1611 2025-04-10    -1 same  9.26
+ TACUSDT 2026-07-07 0.1395 2026-05-22     1 stop -1.18
+sum R of these 15.0
+primary without these 9 trades: mean R +0.081 PF 1.135 PF ex-top-1% 0.928
+
+BNXUSDT around 2023-02-22:
+         t  open  close  quote_volume
+2023-02-22 1.411  1.585  5.774576e+07
+2023-02-23 1.585  1.355  8.998339e+07
+2023-02-24 1.355  1.545  6.372738e+08
+2023-02-25 1.545  1.342  5.254808e+08

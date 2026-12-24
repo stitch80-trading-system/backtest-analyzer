@@ -39,7 +39,7 @@ def test_fee_split_across_two_legs_hand_computed_with_entry_ne_exit():
     EXECUTION_MODEL.md §2: fee_cost = (fee_bps / 2 / 10_000) * (entry + exit) * size.
     Hand-computed: fee_bps=30, entry=100, exit=120, size=2 ->
       (30 / 2 / 10_000) * (100 + 120) * 2 = 0.0015 * 220 * 2 = 0.66
-    entry != exit deliberately (task-4-brief.md §4) — charging the whole round trip
+    entry != exit deliberately — charging the whole round trip
     off one leg's notional (e.g. exit only) would give 0.0015*2*120*2=0.72, a
     different number, so this only proves the split-by-leg formula if entry != exit.
     """
@@ -100,12 +100,12 @@ def test_negative_funding_apr_flips_both_sides():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# funding — unrecognised side (I2)
+# funding — unrecognised side
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_unrecognised_side_raises_instead_of_silently_becoming_a_short():
     """
-    I2 (task-4-findings-r1.md): before the fix, `sign = 1.0 if side == 'BUY' else
+    Before the fix, `sign = 1.0 if side == 'BUY' else
     -1.0` meant ANY side other than exactly 'BUY' fell to the short branch. A
     future caller passing 'buy' (lowercase) or 'LONG' would book a funding CREDIT
     for what is actually a long — a silent sign flip. Must raise instead.
@@ -141,7 +141,7 @@ def test_proxy_listing_does_not_validate_side_either():
 
 def test_funding_accrues_exactly_one_bar_rate_per_held_bar_no_off_by_one():
     """
-    task-4-brief.md §4, read carefully: 'a position entered on bar e and exited on
+    The rule, read carefully: 'a position entered on bar e and exited on
     bar x accrues over bars e+1..x, i.e. x - e bar-rates.' The entry bar itself
     contributes nothing (EXECUTION_MODEL.md §2) — it must never be in bar_closes.
 

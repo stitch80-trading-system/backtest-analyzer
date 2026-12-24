@@ -8,7 +8,7 @@ bars fall through and re-fire as a later type rather than disappearing. The
 subset sweep answers the second question; this answers the first.
 
 attribute_by_signal_type lives in windows.py, not report_json.py -- moved
-there (fix for a review finding) because report_json.py is documented as
+there because report_json.py is documented as
 free of any dependency on analyze.py, and this function needs
 analyze.compute_stats. windows.py already depends on analyze.py legitimately
 and already exists to compute stats over subsets of a trade list; slicing by
@@ -58,7 +58,7 @@ def _running_equity_trades(type_pnls):
     Build a trade list the way a real simulation does: `equity` is a RUNNING
     total (INITIAL_DEPOSIT + cumulative pnl across ALL of `type_pnls`, in
     order), not `_t`'s independent 100000 + this-trade's-own-pnl. Needed to
-    reproduce the equity-contamination bug (Critical review finding): a later
+    reproduce the equity-contamination bug (a real earlier defect): a later
     trade's raw `equity` must carry an EARLIER trade's pnl too, or grouping by
     type would trivially "fix" the number even with the bug still present.
     """
@@ -74,12 +74,12 @@ def _running_equity_trades(type_pnls):
 
 def test_losing_signal_type_group_reports_its_own_negative_return_pct():
     """
-    Regression test for the equity-contamination bug (Critical finding):
+    Regression test for the equity-contamination bug:
     compute_stats on a per-type group used to see the group's trades with
     their RAW `equity`, inherited from whichever other type's trades closed
     first in the master list. RIBBON_MIDPOINT's one trade here lost $5,000,
     but its raw equity (115000) carries EMA21_CONFLUENCE's prior +$20,000 --
-    the reviewer's own repro numbers. Rebased, it must show ITS OWN -$5,000
+    the reproduction numbers of the original bug. Rebased, it must show ITS OWN -$5,000
     against its own $100k start, not train's leftover $120k.
     """
     trades = _running_equity_trades([

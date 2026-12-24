@@ -1,8 +1,8 @@
 """
-Tests for analyze.compute_stats: the stopped/be_stops bucket fix (task-4-brief.md
-§5, C2), the costs_modelled/total_fees/total_funding fields it gains for the
+Tests for analyze.compute_stats: the stopped/be_stops bucket fix, the
+costs_modelled/total_fees/total_funding fields it gains for the
 cost model (EXECUTION_MODEL.md §2, task 6.4), and the max_dd / max_dd_pct
-independent-tracking fix (task-maxdd-brief.md).
+independent-tracking fix.
 """
 
 import pytest
@@ -22,7 +22,7 @@ def _trade(pnl, status, gross_pnl=None, fee_cost=0.0, funding_cost=0.0, equity=I
 
 def test_c2_breakeven_stop_counted_only_once_not_double_bucketed():
     """
-    C2 (task-4-brief.md §5): a trade whose status is 'Stopped at breakeven' must be
+    A trade whose status is 'Stopped at breakeven' must be
     counted in be_stops only. Before the fix, the substring-only buckets ('Stopped'
     in status, 'breakeven' in status) counted it in BOTH, inflating the printed
     SL-Out column by every breakeven stop — confirmed live as SL-Out 6 / BE 1 where
@@ -110,7 +110,7 @@ def test_compute_stats_costs_modelled_false_is_reported():
 
 def test_missing_fee_or_funding_cost_key_raises_keyerror():
     """
-    I3 (task-4-findings-r1.md): before the fix, `t.get('fee_cost', 0.0)` /
+    Before the fix, `t.get('fee_cost', 0.0)` /
     `t.get('funding_cost', 0.0)` silently under-reported costs for any trade
     record missing one of these keys — e.g. task 6.5's portfolio trade records —
     printing "CostsModelled True / TotalFees $0.00" as if modelled and negligible
@@ -141,7 +141,7 @@ def test_missing_fee_or_funding_cost_key_raises_keyerror():
 
 def test_max_dd_and_max_dd_pct_can_come_from_different_trades():
     """
-    task-maxdd-brief.md: max_dd (dollar) and max_dd_pct (percentage) are two
+    max_dd (dollar) and max_dd_pct (percentage) are two
     different statistics and must be tracked independently. Forcing max_dd_pct
     to be "the percentage AT the trade with max dollar drawdown" understates it
     whenever the true largest percentage drawdown happens on a different trade
@@ -161,7 +161,7 @@ def test_max_dd_and_max_dd_pct_can_come_from_different_trades():
     inside the `if dd > max_dd` branch, so it reports trade 3's percentage
     (10.0) instead of the true maximum (20.0). Observed pre-fix value,
     verified by running this test against the pre-fix drawdown block:
-    max_dd_pct == 10.0 (see task-maxdd-report.md).
+    max_dd_pct == 10.0.
     """
     trades = [
         _trade(-20_000, 'Closed by opposite signal', equity=80_000),

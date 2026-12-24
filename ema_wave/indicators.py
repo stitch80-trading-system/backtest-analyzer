@@ -7,8 +7,7 @@ ADX (Average Directional Index) and ATR (Average True Range) — ported from the
 smoothing, same warmup and DX-buffer semantics) — NOT a re-derivation. It was
 validated exact against the engine's own stored `adx` column: zero difference
 across 721 bars on XYZ:GOLD, XYZ:NVDA and XYZ:CL
-(`.superpowers/sdd/phase6-followups/admission-brief.md`, which carries the
-original `adxcalc-validated.py` this module is moved from unchanged).
+(this module is moved unchanged from the script used for that validation).
 
 The engine's stored `adx` column is the ground truth this module tracks — a
 future change here (or to AdxCalculator.kt) must be RE-validated against that

@@ -84,7 +84,7 @@ def test_infinite_profit_factor_never_wins():
 
 def test_infinite_profit_factor_excluded_even_with_many_trades():
     """
-    The brief's own inf-PF row happens to also be thin (3 trades), so that
+    The inf-PF row above happens to also be thin (3 trades), so that
     test alone can pass even without an isfinite check -- min_trades would
     exclude the same row for an unrelated reason. This isolates the isfinite
     guard: the inf row clears min_trades comfortably (50 trades) and must
@@ -147,15 +147,14 @@ def test_ineligible_rows_are_excluded():
 
 
 # ---------------------------------------------------------------------------
-# Beyond the brief: guards the brief calls for in prose but doesn't test
-# directly, plus the pooling rule (the brief leaves the exact formula open).
+# Further guards not tested directly above, plus the pooling rule.
 # ---------------------------------------------------------------------------
 
 def test_non_v1_sl_variant_rows_are_excluded():
     """
     The engine can only execute V1-SL (no breakeven-stop logic). A winning
     config in another variant is not a recommendation the engine can run --
-    recommending it is worthless, per the task brief.
+    recommending it is worthless.
     """
     rows = [_row(variant='V3-BE1R', toggles='E', pf=9.0),
             _row(variant='V1-SL', toggles='E,M', pf=1.5)]
@@ -256,7 +255,7 @@ def test_thin_wild_series_cannot_win_a_scope_via_plain_averaging():
 
     Plain averaging would crown 'E' (5.525 > 1.5). Pooling must crown 'E,M'
     (1.5 > 1.4107) instead -- exactly the "thin series with a wild PF
-    dominates a scope" failure the task brief calls out.
+    dominates a scope" failure.
     """
     rows = [
         _row(symbol='SYM_X', interval='1d', toggles='E', pf=10.0, trades=21),

@@ -1,3 +1,7 @@
+NOTE: archived strategy, removed from the engine on 2026-09-05. Any numbers or
+performance statements below are preliminary, come from a simulator later found to
+have defects, and are not evidence of profitability. See ../ARCHIVED.md.
+
 BACKTEST ANALYSIS V6 — Wider BUY Stop-Loss, No Trailing
 =========================================================
 

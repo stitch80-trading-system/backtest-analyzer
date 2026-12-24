@@ -1,7 +1,6 @@
 """
 Tests for ema_wave/dataguards.py — G1 (non-positive prices), G2 (series gaps),
-G3 (OHLC bounds violations). Binding spec: EXECUTION_MODEL.md §4,
-task-guards-brief.md.
+G3 (OHLC bounds violations). Binding spec: EXECUTION_MODEL.md §4.
 """
 
 from datetime import datetime, timedelta
@@ -197,7 +196,7 @@ def test_segment_series_empty_candles_raises_value_error():
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # G2 — resolve_max_gap_intervals / data_source-aware defaults at 1d
-# (task-guards-findings-r1.md C1: a single universal 3-interval (72h) tolerance
+# (a single universal 3-interval (72h) tolerance
 # applied to calendar-gapped daily data fragments a real series on every routine
 # holiday closure and reports it as one innocuous `discarded:` line. `1d` had
 # zero G2 test coverage before this round.)
@@ -242,7 +241,7 @@ def test_weekend_gap_at_1d_does_not_split_under_either_default():
 
 
 def test_good_friday_96h_gap_does_not_split_under_proxy_default():
-    """The literal C1 fix: a Thu-close -> Mon-open closure (96h, e.g. Good
+    """The literal fix: a Thu-close -> Mon-open closure (96h, e.g. Good
     Friday) must NOT fragment a real proxy daily series. 96h <= 120h (5x24)."""
     thursday = datetime(2024, 3, 28)
     candles = _daily_gap_candles(thursday, gap_hours=96)
@@ -306,7 +305,7 @@ def test_explicit_max_gap_intervals_overrides_the_proxy_default():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# G2 — chronological-order precondition (task-guards-findings-r1.md M3)
+# G2 — chronological-order precondition
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_segment_series_raises_value_error_on_duplicate_timestamp():

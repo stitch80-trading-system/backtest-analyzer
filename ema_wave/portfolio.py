@@ -21,7 +21,7 @@ Scope this module deliberately does NOT cover:
     variant — V5/V6 are research variants that may never gate capital on any tier,
     so a portfolio engine has no obligation to reproduce their accumulation
     behaviour. `run_portfolio` therefore RAISES MultiPositionVariantNotAllowed if
-    any series' resolved config has `multi` truthy (task-5-6-findings-r1.md A1)
+    any series' resolved config has `multi` truthy
     rather than silently running a plausible-looking but not-actually-V5/V6 result
     — `multi` IS read, only to refuse it. Only `use_sl` and `be_at_r` — the same
     two knobs run_single_position takes — drive the simulation itself.
@@ -122,7 +122,7 @@ class ProxySeriesNotAllowed(Exception):
 class MultiPositionVariantNotAllowed(Exception):
     """
     Raised by run_portfolio when a series' own resolved config has `multi` truthy
-    (task-5-6-findings-r1.md A1) — the `variant_cfg` fallback for a symbol absent
+    — the `variant_cfg` fallback for a symbol absent
     from `variant_by_symbol`, or that symbol's own entry in the map (task 10). This
     module holds at most one open position per series (module docstring) and cannot
     honestly reproduce V5-Multi/V6-MBE1R's same-underlying accumulation — running
@@ -189,9 +189,9 @@ class _PortfolioPosition:
         Finalize at `price` (the honest market fill — EXECUTION_MODEL.md §2).
         `exit_time` is the bar timestamp this position actually closed on — the
         caller's `t` in the main loop, or the last candle's time in the "close
-        remaining" tail. Recorded (task-5-6-findings-r1.md I5) so a caller can
-        order trades by when they truly closed, not by when they opened: C1's fix
-        depends on this — see run_portfolio's final sort.
+        remaining" tail. Recorded so a caller can
+        order trades by when they truly closed, not by when they opened: the final sort
+        depends on this — see run_portfolio.
         """
         self.close_price = price
         self.exit_time = exit_time
@@ -212,8 +212,7 @@ class _PortfolioPosition:
 
     def to_trade_dict(self, equity):
         """Same shape as analyze's engines produce, plus 'symbol' and 'exit_time'
-        (task-5-6-brief.md §Returns, task-5-6-findings-r1.md I5) — so compute_stats
-        and report_json consume portfolio trades and single-name trades identically."""
+        so compute_stats and report_json consume portfolio trades and single-name trades identically."""
         pnl_pct = (self.realized_pnl / (equity - self.realized_pnl)) * 100 if (equity - self.realized_pnl) > 0 else 0
         return {
             'symbol': self.symbol,
@@ -262,7 +261,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
     Run every series in `series_inputs` against ONE shared equity (EXECUTION_MODEL.md
     §5). `variant_cfg` is a VARIANTS[name]-shaped dict: `use_sl` and `be_at_r` drive
     the simulation; `multi` is read only to raise if it's truthy (see the module
-    docstring's scope note and A1 below).
+    docstring's scope note).
 
     `variant_by_symbol` (task 10), if given, maps symbol -> variant config: each
     series is simulated under its OWN resolved config, `variant_by_symbol.get(symbol,
@@ -299,7 +298,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
     admission.UnknownAdmissionOrder if `admission_order` is not one of
     admission.STRATEGIES, and admission.StopDistanceRequiresStopLoss if
     `admission_order='stop-distance'` is combined with a variant whose
-    use_sl is False (admission-findings-r1.md LOW — 'stop-distance' ranks by
+    use_sl is False ('stop-distance' ranks by
     a stop distance V2-NoSL never actually trades on) — all five checked up
     front, before any bar is walked.
 
@@ -334,7 +333,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
          structurally cannot, because the code that would add it has not executed
          yet. See admission.py's module docstring for the full reasoning and
          test_admission.py for the run_portfolio-driven proof.
-      3. Then close out same-bar orphans (I2, task-final-wave). Any position just
+      3. Then close out same-bar orphans. Any position just
          admitted in step 2 whose own series has no bar after `t` (its entry bar
          IS its series' last bar) is closed right here, at `t` — AFTER every
          candidate for `t` has already been admitted or rejected, so this never
@@ -352,15 +351,14 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
 
     Returns a dict: caps, admission_order (the strategy name actually used — same
     string this function was called with), trades (+'symbol'/'exit_time' per
-    trade, sorted by exit_time with `equity`/`pnl_pct` RE-DERIVED in that order —
-    task-5-6-findings-r1.md C1/I5, task-5-6-findings-r2.md N1), rejected_signals
+    trade, sorted by exit_time with `equity`/`pnl_pct` RE-DERIVED in that order), rejected_signals
     ({time, symbol, side, reason}), equity_curve ({time, equity} at every
     equity change, seeded with {t0, INITIAL_DEPOSIT}, then one point per trade
-    built from that same re-derivation — I4/N1), metrics (compute_stats over
-    the exit-ordered, re-derived trade list — see the C1/N1 fix notes below),
+    built from that same re-derivation), metrics (compute_stats over
+    the exit-ordered, re-derived trade list — see the sorting notes below),
     and skipped_unusable_stop (int).
 
-    C1 fix (task-5-6-findings-r1.md): trades are APPENDED in exit order (that is
+    Trades are APPENDED in exit order (that is
     what equity actually compounds along), but the "close remaining" tail can
     append a trade whose own exit_time precedes trades already appended by the
     main loop (a series that ends early still gets closed only after the main
@@ -372,7 +370,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
     (trades[-1]['equity'] stops being the last trade to actually CLOSE) and every
     drawdown figure compute_stats derives from walking the list in order.
 
-    N1 fix (task-5-6-findings-r2.md): C1's sort reorders the PAIRS but, on its
+    The sort reorders the PAIRS but, on its
     own, does nothing to the `equity`/`pnl_pct` values already baked into each
     dict at APPEND time — those came from the local `equity` variable in the
     simulation's own processing order, which is exactly what the tail scenario
@@ -406,7 +404,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
     def _cfg_for(symbol):
         return (variant_by_symbol or {}).get(symbol, variant_cfg)
 
-    # A1 (task-5-6-findings-r1.md): a multi-position variant cannot be honestly
+    # A multi-position variant cannot be honestly
     # reproduced by a simulator that holds at most one open position per series
     # (module docstring) — raise rather than silently returning a plausible
     # result that is not actually V5-Multi/V6-MBE1R. Checked against EVERY series'
@@ -422,7 +420,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
                 f"V4-BE2R may run through here."
             )
 
-        # admission-findings-r1.md LOW: 'stop-distance' ranks candidates by
+        # 'stop-distance' ranks candidates by
         # abs(entry - sl_price) / entry, but a use_sl=False variant (V2-NoSL)
         # never sizes or exits on that quantity at all — calc_position_size falls
         # back to a flat FALLBACK_SL_PCT of entry, ignoring sl_price entirely, for
@@ -459,7 +457,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
     signal_of = {si.symbol: {s['time']: s for s in si.signals} for si in series_inputs}
     listing_of = {si.symbol: si.listing for si in series_inputs}
     interval_of = {si.symbol: si.interval for si in series_inputs}
-    # I2 (task-final-wave): the timestamp of each symbol's own LAST candle —
+    # The timestamp of each symbol's own LAST candle —
     # precomputed once so admission (step 2/3 below) can tell, without
     # re-deriving it, whether a position it just opened has any bar left in
     # ITS OWN series to ever be resolved against.
@@ -484,10 +482,10 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
     rejected_signals = []
     # Seeded with {t0, INITIAL_DEPOSIT} so this is a CURVE (a value at every point
     # in time) rather than a delta list that starts wherever the first trade
-    # happens to close (task-5-6-findings-r1.md I4). The rest of this list is
+    # happens to close. The rest of this list is
     # appended after the final exit_time sort below, from the SAME cumulative
-    # re-derivation that fixes each trade's own `equity` (task-5-6-findings-r2.md
-    # N1) — not built incrementally during the loop below, since the "close
+    # re-derivation that fixes each trade's own `equity` — not built incrementally
+    # during the loop below, since the "close
     # remaining" tail can close a position whose exit_time precedes one the main
     # loop already closed, and this seed is the only entry that needs to exist
     # before that re-derivation runs.
@@ -519,7 +517,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
     def _close_out_at_own_last_bar(symbol):
         """
         Close `open_by_symbol[symbol]` at its own series' final candle, status
-        'Open (EOD)' (I2, task-final-wave) — the shared body for two call
+        'Open (EOD)' — the shared body for two call
         sites below: step 3 (a position admitted on the SAME bar its own
         series ends on) and the "close remaining" tail (now a defensive
         backstop only — see its comment). Reads `candles_of[symbol][-1]`
@@ -567,7 +565,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
                 # (sizing the next admission off the equity truly available at
                 # this point in the simulation's real processing order), but
                 # NOT necessarily the value that will end up in the returned
-                # trade dict — see the N1 re-derivation after the final sort,
+                # trade dict — see the re-derivation after the final sort,
                 # below, for why (a later "close remaining" tail close can have
                 # an EARLIER exit_time than trades the main loop already closed).
                 trade_dict = pos.to_trade_dict(equity)
@@ -613,7 +611,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
         # _alphabetical).
         candidates = admission.order_candidates(candidates, admission_ctx)
 
-        newly_admitted = []  # I2 below: symbols admitted THIS timestamp
+        newly_admitted = []  # Step 3 below: symbols admitted THIS timestamp
         for cand in candidates:
             symbol, sig = cand.symbol, cand.sig
             side = sig['signal']
@@ -652,7 +650,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
                 be_threshold = abs(entry_price - sl_price) * be_at_r
 
             open_by_symbol[symbol] = _PortfolioPosition(
-                # Direct indexing, not .get() (task-5-6-findings-r1.md minor):
+                # Direct indexing, not .get():
                 # sig['signal'], sig['close'] and sig['sl_price'] above already
                 # index directly — a signal missing 'signal_type' is a caller bug
                 # and should raise loudly, not silently label the trade type None.
@@ -664,7 +662,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
             cluster_open_count[cluster_id] += 1
             newly_admitted.append(symbol)
 
-        # ── Step 3 (I2, task-final-wave): close, THIS SAME timestamp, any
+        # ── Step 3: close, THIS SAME timestamp, any
         # position just admitted whose own series has no bar after `t` ──
         # Deliberately AFTER the candidates loop above has fully decided every
         # admission/rejection for `t` — so this never changes which candidates
@@ -681,14 +679,14 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
         # every later admission off STALE equity that doesn't yet reflect
         # this position's already-known outcome, until the "close remaining"
         # tail below finally runs at the very end of the WHOLE multi-series
-        # timeline. Repro (task-final-wave I2): a trade record saying AAA
+        # timeline. For example, a trade record saying AAA
         # held zero bars and closed at t=0, alongside a rejection saying
         # something blocked BBB at t=2, with nothing reconciling the two.
         for symbol in newly_admitted:
             if t == last_time_of[symbol]:
                 _close_out_at_own_last_bar(symbol)
 
-    # Close remaining: DEFENSIVE BACKSTOP ONLY (I2, task-final-wave) — step 3
+    # Close remaining: DEFENSIVE BACKSTOP ONLY — step 3
     # above now closes, within the SAME timestamp, any position admitted on
     # its own series' last bar, so this should never find anything left in
     # open_by_symbol: every symbol's own last-bar timestamp is one of
@@ -703,7 +701,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
     for symbol in list(open_by_symbol.keys()):
         _close_out_at_own_last_bar(symbol)
 
-    # C1/I4 (task-5-6-findings-r1.md): sort by exit_time / time, NEVER by the
+    # Sort by exit_time / time, NEVER by the
     # entry `time` — see the exit-order note in this function's docstring for why
     # append order alone (in particular across the "close remaining" tail) is not
     # reliably chronological. `sorted()`, not `.sort()`, so this is unambiguously
@@ -711,7 +709,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
     # reliance on in-place mutation happening to have run first.
     trades = sorted(trades, key=lambda tr: tr['exit_time'])
 
-    # N1 (task-5-6-findings-r2.md): the sort above reorders the PAIRS but does
+    # The sort above reorders the PAIRS but does
     # nothing to the `equity`/`pnl_pct` values already baked into each dict at
     # APPEND time from the local `equity` variable above. That variable advances
     # in the SIMULATION's own processing order — every timestamp's step 1, then
@@ -722,7 +720,7 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
     # timeline and is only closed after the ENTIRE main loop above has already
     # run — so its baked `equity` already double-counts every trade a LATER
     # timestamp closed in the main loop, even though its own exit_time can
-    # precede theirs. Left alone, this is the I4 failure mode relocated from the
+    # precede theirs. Left alone, this is the same failure mode relocated from the
     # list's order onto the values living inside it, not eliminated by the sort.
     #
     # Fix: re-derive `equity`/`pnl_pct` from INITIAL_DEPOSIT by walking the
@@ -759,23 +757,23 @@ def run_portfolio(series_inputs, variant_cfg, caps=Caps(), admission_order='alph
 # ═══════════════════════════════════════════════════════════════════════════════
 # CLI — own entry point, own --interval (analyze.py's main() loops ['4h', '1d']
 # internally and has no --interval flag; a portfolio run is single-interval by
-# construction, so it cannot be bolted onto that loop — task-5-6-brief.md).
+# construction, so it cannot be bolted onto that loop).
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _load_portfolio_series(symbol, interval, data_source, base_dir, allow_nonpositive,
                             max_gap_intervals, segment_mode):
     """
     Load, guard (G1/G2/G3) and segment ONE symbol's data for a portfolio run
-    (task-final-wave I3) — main()'s per-symbol wiring, extracted so it is
+    — main()'s per-symbol wiring, extracted so it is
     directly testable without invoking main() itself (main() may not be
-    invoked in a test — task-5-6-brief.md's hard constraint — the same reason
+    invoked in a test — the same reason
     analyze.py's _data_quality_block/_segment_label/_select_segments/
     _build_series_report_entry were extracted out of ITS main()).
 
     Before this fix, main() hardcoded dataguards.longest_segment and silently
     truncated a gapped series with no way for the operator to choose
     otherwise, and printed no _data_quality_block at all — contradicting the
-    invariant task 6.G established for analyze.py/analyze_multi.py: "a clean
+    invariant established for analyze.py/analyze_multi.py: "a clean
     series still prints the block — silence is not evidence of cleanliness"
     (analyze.py's _data_quality_block docstring). Both are fixed here: G2
     segmentation now honours `segment_mode` ('longest' default, 'all' runs
@@ -795,7 +793,7 @@ def _load_portfolio_series(symbol, interval, data_source, base_dir, allow_nonpos
         is byte-identical to the bare `symbol` (_segment_label's own
         contract), so this is a no-op for every published portfolio run.
       - `series_report_entries`: one report_json series[] entry per segment,
-        SAME symbol label as its SeriesInput (M3's same-wave fix: a JSON
+        SAME symbol label as its SeriesInput (a JSON
         series[] entry must carry whatever label disambiguates it, not the
         bare symbol, or two segments collide on (symbol, interval)). Tier is
         looked up against the REAL `symbol`, not the segment label — tier is
@@ -861,7 +859,7 @@ def main():
     parser.add_argument('--data-source', default='venue', dest='data_source', choices=['venue'],
                         help="registry.lookup data_source for every symbol. 'venue' is the only "
                              "accepted choice — run_portfolio itself raises ProxySeriesNotAllowed "
-                             "for a proxy listing (task-5-6-findings-r1.md minor), so offering "
+                             "for a proxy listing, so offering "
                              "'proxy' as a choice here would only produce an unhandled traceback "
                              "instead of argparse's own clean 'invalid choice' error.")
     parser.add_argument('--variant', default='V1-SL', choices=list(VARIANTS.keys()),
@@ -874,7 +872,7 @@ def main():
     parser.add_argument('--allow-nonpositive', action='store_true', dest='allow_nonpositive',
                         help='G1 override, same semantics as analyze.py --allow-nonpositive.')
     parser.add_argument('--segment', default='longest', choices=['longest', 'all'],
-                        help="G2 (EXECUTION_MODEL.md §4, task-final-wave I3): 'longest' (default) runs "
+                        help="G2 (EXECUTION_MODEL.md §4): 'longest' (default) runs "
                              "only each symbol's longest contiguous bar segment; 'all' runs every "
                              "segment of every symbol, each admitted into the SAME shared portfolio as "
                              "its own series (labelled e.g. 'BTCUSDT_seg2' — see _load_portfolio_series). "
@@ -892,8 +890,8 @@ def main():
     parser.add_argument('--admission-seed', type=int, default=0, dest='admission_seed',
                         help="Seed for admission_order='random' (admission.py's own ctx.seed) — "
                              "ignored by the other four strategies. run_portfolio's own "
-                             "admission_seed parameter already accepted this (admission-brief.md); "
-                             "it just wasn't reachable from the CLI (admission-findings-r1.md LOW), "
+                             "admission_seed parameter already accepted this; "
+                             "it just wasn't reachable from the CLI, "
                              "so the only 'random' a CLI user could ever run was seed 0.")
     parser.add_argument('--json-out', default=None, dest='json_out',
                         help='Write the consolidated report (report_json.build_report) to this path.')
@@ -905,13 +903,12 @@ def main():
                 max_positions_per_cluster=args.max_positions_per_cluster)
 
     series_inputs = []
-    series_reports = []  # --json-out only (I3) — one report_json series[] entry per segment actually run
+    series_reports = []  # --json-out only — one report_json series[] entry per segment actually run
     for symbol in symbols:
         sym_series_inputs, sym_series_reports, data_quality_text = _load_portfolio_series(
             symbol, args.interval, args.data_source, base_dir, args.allow_nonpositive,
             args.max_gap_intervals, args.segment)
-        # Printed unconditionally — clean or not (task-guards-findings-r1.md
-        # I3's invariant, task-final-wave I3: this CLI used to print no
+        # Printed unconditionally — clean or not (this CLI used to print no
         # data-quality block at all).
         print()
         print(data_quality_text)
@@ -932,10 +929,10 @@ def main():
               f'PF: {m["profit_factor"]:.2f}   MaxDD: {m["max_dd_pct"]:.1f}%')
 
     if args.json_out:
-        # series=series_reports (task-final-wave I3 — this used to be the
+        # series=series_reports (this used to be the
         # hardcoded empty list `[]`, discarding _repair_report/_offending and
         # printing no data-quality block at all, contradicting the invariant
-        # task 6.G established for analyze.py/analyze_multi.py: "a clean
+        # established for analyze.py/analyze_multi.py: "a clean
         # series still prints the block — silence is not evidence of
         # cleanliness"). Each entry's `variants` is still always `[]`: this
         # CLI runs ONE variant across the shared portfolio, not the per-symbol
@@ -944,7 +941,7 @@ def main():
         # analyze.py's job, not this one's), so there is no per-series metrics
         # block to report honestly — only the data-quality fields
         # (bars/tier/segments_discarded/ohlc_repairs), which this run DID
-        # compute and must not omit. `portfolio.variant`/`run.variant` (I1)
+        # compute and must not omit. `portfolio.variant`/`run.variant`
         # are what tell a reader which VARIANTS name actually ran.
         report = report_json.build_report(
             series=series_reports,
@@ -953,7 +950,7 @@ def main():
             universe_version=None,
             variant=args.variant, symbols=symbols, interval=args.interval,
             admission_order=args.admission_order,
-            # FIX 1 (final-review wave): which registry store backed this run's
+            # Which registry store backed this run's
             # fee/funding lookups — csv path or live universe_version.id, never
             # the DSN — so a run without REGISTRY_DSN exported is never
             # silently indistinguishable from a registry-backed one.

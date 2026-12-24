@@ -1,3 +1,6 @@
+NOTE: this is an early description, kept for history. EXECUTION_MODEL.md is the
+binding specification; where the two disagree, EXECUTION_MODEL.md is right.
+
 EMA Wave Trend-Following Strategy — Backtest Analysis
 =====================================================
 
@@ -10,7 +13,10 @@ Strategy Overview (from application.conf):
   - Volume confirmation: disabled
   - SL: ATR_OFFSET (1.0x ATR below/above ribbon edge)
   - Trailing SL: NONE
-  - Exit: EMA(8/21) crossover exit + ribbon close (3 consecutive bars inside)
+  - Exit signals: none from the engine. The EMA(8/21) crossover exit and the
+    ribbon close exit are configured (ema-crossover-exit, ribbon-close-exit)
+    but not implemented, and the simulator does not apply them. It exits on the
+    stop, on the next signal (a simulator convention) or at the end of the data.
   - Regime filter: NONE
   - Cooldown: 20 bars same-direction, 10 bars global
 

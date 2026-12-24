@@ -137,6 +137,9 @@ Phase 4 has not started; the registry does not exist. Costs and clusters come in
 `venue`, `wire_symbol`, `family`). Phase 4 replaces the file behind that interface and no
 caller changes.
 
+*Updated 2026-12-23: Phase 4 has since landed. `registry.py` reads the Postgres registry when
+`REGISTRY_DSN` is set and falls back to this CSV otherwise.*
+
 Mapping: CSV `fee_bps_roundtrip` → `fee_bps`, `funding_apr_pct` → `funding_apr`,
 `cluster` → `cluster_id`.
 
@@ -161,6 +164,9 @@ ATR and every derived stop are computed straight across such a hole. The simulat
 series wherever the bar-to-bar spacing exceeds `MAX_GAP_INTERVALS` (default 3) times the
 interval, runs the **longest contiguous segment**, and reports every discarded span with its
 bar count. `--segment all` runs each segment separately.
+
+*Updated 2026-12-23: the default is 3 except for proxy 1d series, where it is 5
+(`dataguards.resolve_max_gap_intervals`); `--max-gap-intervals` overrides both.*
 
 **G3 — OHLC violations.** Yahoo closes fall outside their own low–high range on 6.2% of `JPY`
 bars, 2.4–2.9% of `GBP`/`EUR`, and one bar each in `BRENTOIL` and `COPPER`. A bar violating

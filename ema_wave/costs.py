@@ -22,7 +22,7 @@ class UnknownSide(Exception):
     listing. No default — falling through to the short branch (the old `1.0 if side
     == 'BUY' else -1.0`) would silently flip the sign of the funding charge for
     anything misspelled or differently-cased ('buy', 'LONG', ...), turning a real
-    charge into a credit with no test able to catch it (task-4-findings-r1.md I2).
+    charge into a credit with no test able to catch it.
     """
 
 
@@ -58,8 +58,8 @@ def funding_rate_per_bar(listing, interval) -> float:
     the ten portfolio names). `funding_cost` below applies the SIDE's sign
     (+1 long / -1 short) on top of whatever sign this already carries, so a
     long pays only when the underlying rate is positive; on a negative-
-    funding_apr listing, that same +1 makes a long receive (task-final-wave
-    M7 — see test_negative_funding_apr_flips_both_sides in test_costs.py):
+    funding_apr listing, that same +1 makes a long receive (see
+    test_negative_funding_apr_flips_both_sides in test_costs.py):
 
         bar_rate = listing.funding_apr / 100 * bar_hours(interval) / (365 * 24)
     """
@@ -77,7 +77,7 @@ def funding_cost(listing, interval, side, size, bar_closes) -> float:
 
     `side == 'BUY'` pays (a positive charge); `side == 'SELL'` receives (a
     negative charge, i.e. a credit) the same positive funding_apr. Any other
-    `side` raises UnknownSide (task-4-findings-r1.md I2) rather than silently
+    `side` raises UnknownSide rather than silently
     falling to the short branch — a sign flip on a value no test could catch.
 
     0.0 when the listing doesn't model costs (a proxy/Tier B series) — checked

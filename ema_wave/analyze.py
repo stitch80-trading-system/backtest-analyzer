@@ -131,7 +131,7 @@ def load_candles(filepath):
 
 def _resolve_data_paths(symbol, interval, base_dir):
     """
-    Symbol-parameterized signals/candles input paths (task-4-findings-r1.md I1).
+    Symbol-parameterized signals/candles input paths.
 
     Before this fix, main() always loaded the generic signals_{interval}.csv /
     candles_{interval}.csv (BTCUSDT's data) regardless of --symbol, so --symbol
@@ -142,11 +142,11 @@ def _resolve_data_paths(symbol, interval, base_dir):
     candles_{interval}.csv) so today's hand-exported files keep working unchanged.
     Every other symbol uses the analyze_multi.py-style parameterized names
     (signals_{symbol}_{interval}.csv / candles_{symbol}_{interval}.csv, matching
-    analyze_multi.py:78-79) so two different --symbol runs can never resolve to
+    analyze_multi.py's main()) so two different --symbol runs can never resolve to
     the same input file.
 
     Kept as a small pure function (no filesystem access, no printing) so a data
-    guard (G1/G2/G3, a later dispatch) can be inserted around load_signals/
+    guard (G1/G2/G3) can be inserted around load_signals/
     load_candles without needing to touch path resolution at all.
     """
     if symbol == 'BTCUSDT':
@@ -155,7 +155,7 @@ def _resolve_data_paths(symbol, interval, base_dir):
 
 def _require_data_files(sig_path, candle_path, symbol, interval):
     """
-    Hard-error when a derived data file is absent (task-4-findings-r1.md I1).
+    Hard-error when a derived data file is absent.
 
     The previous check (`if not sig_path.exists() or not candle_path.exists():
     print(...); continue`) silently skipped the interval and kept going — exactly
@@ -172,8 +172,8 @@ def _load_and_guard_candles(candle_path, symbol, interval, allow_nonpositive):
     """
     Load a candles CSV and run G3 then G1 on it (EXECUTION_MODEL.md §4's wiring).
 
-    The order is load-bearing, not incidental (task-guards-findings-r1.md M1 —
-    this docstring previously stated the opposite rationale; that was wrong and
+    The order is load-bearing, not incidental (this docstring previously stated the
+    opposite rationale; that was wrong and
     has been corrected here and in EXECUTION_MODEL.md §4). repair_ohlc only
     ever widens `low` downward or `high` upward to enclose `open`/`close`, and
     never touches `open`/`close` themselves. So repair can turn a bar with a
@@ -202,10 +202,9 @@ def _load_and_guard_candles(candle_path, symbol, interval, allow_nonpositive):
     _select_segments.
 
     A new function rather than teaching this to load_candles itself: load_candles
-    is also imported directly, unguarded, by analyze_adx_compare.py (not part of
-    this dispatch's scope), and changing its signature would be exactly the kind
-    of signature drift task-4's re-review explicitly checked analyze_adx_compare.py
-    for and expects not to see. analyze_multi.py's main() has been recomposed to
+    is also imported directly, unguarded, by analyze_adx_compare.py, and
+    changing its signature would be exactly the kind of signature drift that file
+    must not be exposed to. analyze_multi.py's main() has been recomposed to
     call this function instead, so it shares the same guard behaviour without
     reimplementing it.
 
@@ -286,12 +285,12 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
     (EXECUTION_MODEL.md §2, costs.py) — fees and funding are computed from them
     and subtracted from gross P&L; they never touch the fill price.
 
-    Each trade dict carries `exit_time` (task-5-6-findings-r2.md N3) — the bar
+    Each trade dict carries `exit_time` — the bar
     this position actually closed on (`c['time']` inside the loop, or
     `candles[-1]['time']` on the EOD fallback) — the same field
     run_multi_position's OpenPosition/portfolio.py's _PortfolioPosition already
     carry. Without it, "same trade dicts the single-name engines produce"
-    (task-5-6-brief.md) was false in this one direction, and any shared
+    was false in this one direction, and any shared
     consumer keying off exit chronology (rather than entry order, which this
     engine's own single-position-at-a-time invariant happens to make identical
     to exit order here) had to special-case `t.get('exit_time', t['time'])`.
@@ -302,11 +301,11 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
     trades = []
     skipped_unusable_stop = 0
 
-    # B1 (task-final-wave-findings-r2.md): indexed once, by time, exactly like
-    # run_multi_position's `signal_at` (:582) and portfolio.py's `signal_of[symbol]`
-    # (:356) — see the in-loop comment below for why a per-position "next signal in
-    # list order" lookahead (I4's original approach) is not the same mechanism and
-    # is not equivalent to this.
+    # Indexed once, by time, exactly like the `signal_at` dict in
+    # run_multi_position and the `signal_of[symbol]` dict in
+    # portfolio.run_portfolio — see the in-loop comment below for why a
+    # per-position "next signal in list order" lookahead (an earlier approach) is
+    # not the same mechanism and is not equivalent to this.
     signal_at = {s['time']: s for s in signals}
 
     for sig_idx, sig in enumerate(signals):
@@ -353,9 +352,9 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
         for ci in range(start_idx + 1, len(candles)):
             c = candles[ci]
             is_last_bar = (ci == len(candles) - 1)
-            # B1 (task-final-wave-findings-r2.md): looked up fresh on every bar,
-            # exactly like run_multi_position's `signal_at.get(c_time)` (:588) and
-            # portfolio.py's `signal_of[symbol].get(t)` (:420) — NOT I4's original
+            # Looked up fresh on every bar,
+            # exactly like run_multi_position's `signal_at.get(c_time)` and
+            # run_portfolio's `signal_of[symbol].get(t)` — NOT the earlier
             # `next_sig_time = signals[sig_idx + 1]['time']`, computed once per
             # position and compared with `==`. That single-signal lookahead was
             # only ever checked against ONE fixed timestamp (whichever signal
@@ -386,7 +385,7 @@ def run_single_position(signals, candles, candle_time_idx, use_sl, be_at_r, list
                     # `sig_here`, not `signals[sig_idx + 1]` — the signal that
                     # actually fired on THIS bar (found via signal_at above) is
                     # not necessarily sig_idx+1 once any earlier signal in
-                    # between was skipped for having no bar of its own (B1).
+                    # between was skipped for having no bar of its own.
                     next_side = sig_here['signal'] if sig_here else None
                     if next_side and next_side != side:
                         status = 'Closed by opposite signal'
@@ -492,7 +491,7 @@ class OpenPosition:
         from it and from `held_closes`. `self.realized_pnl` — what every caller
         adds to equity and reports as the trade's `pnl` — is set to the NET
         (after-cost) number, never gross. `exit_time` is the bar this position
-        actually closed on (task-5-6-findings-r1.md C2/I5) — recorded so
+        actually closed on — recorded so
         run_multi_position can sort its returned trades by when they truly
         closed rather than by when they opened; see that function's final sort.
         """
@@ -538,12 +537,12 @@ class OpenPosition:
         elif event.reason == 'signal':
             self.status = 'Closed by opposite signal'
         else:  # 'eod'
-            # 'Open (EOD)' (task-final-wave, graduated fix), not 'End of data'
+            # 'Open (EOD)', not 'End of data'
             # — one status word, three engines (run_single_position, this
             # OpenPosition, portfolio._PortfolioPosition), shared consumers
             # (compute_stats' status buckets, any downstream report reading
             # `status` text). A known contract divergence left in place is
-            # how I4 happened.
+            # how an earlier defect happened.
             self.status = 'Open (EOD)'
 
         return event
@@ -685,14 +684,14 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r, listi
         last_candle = candles[-1]
         for pos in open_positions:
             if not pos.is_closed():
-                # 'Open (EOD)', not 'End of data' — same graduated fix as
+                # 'Open (EOD)', not 'End of data' — same as
                 # OpenPosition.resolve's own 'eod' branch above.
                 pos.close_at(last_candle['close'], exit_time=last_candle['time'], reason='Open (EOD)')
                 equity += pos.realized_pnl
                 trades.append(pos.to_dict(equity))
 
-    # C2 (task-5-6-findings-r1.md): sort by exit_time, NEVER by the entry `time`
-    # — same defect and same fix as portfolio.run_portfolio's C1 (see its
+    # Sort by exit_time, NEVER by the entry `time`
+    # — same defect and same fix as in portfolio.run_portfolio (see its
     # docstring). Trades are appended in exit order already (this engine walks
     # ONE series' own single timeline, so — unlike run_portfolio's cross-series
     # "close remaining" tail — there is no later timestamp from another series
@@ -705,8 +704,8 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r, listi
     # append order.
     trades.sort(key=lambda t: t['exit_time'])
 
-    # M1 (task-final-wave): re-derive `equity`/`pnl_pct` from INITIAL_DEPOSIT by
-    # walking the now-sorted list — the same N1 fix portfolio.run_portfolio's
+    # Re-derive `equity`/`pnl_pct` from INITIAL_DEPOSIT by
+    # walking the now-sorted list — the same fix portfolio.run_portfolio's
     # own re-derivation applies after ITS sort (see its docstring), applied
     # here for the first time. This is the third instance of the SAME shape:
     # a fix landed on one engine (run_portfolio) and not its twin. Unlike
@@ -718,8 +717,8 @@ def run_multi_position(signals, candles, candle_time_idx, use_sl, be_at_r, listi
     # verified by mutation: deleting this block changes no test's output).
     # Kept anyway and made unconditional rather than relying on that argument
     # holding forever — "correct today only because append order equals exit
-    # order... an argument no test pins" is exactly the shape task-final-wave
-    # M1 flags. Never touch pos_size/gross_pnl/fee_cost/funding_cost, which
+    # order... an argument no test pins" is exactly the shape to avoid. Never touch
+    # pos_size/gross_pnl/fee_cost/funding_cost, which
     # are honest at append time regardless of order.
     eq = INITIAL_DEPOSIT
     for t in trades:
@@ -749,7 +748,7 @@ def run_variant(variant_name, interval, signals, candles, candle_time_idx, listi
 def compute_stats(trades, label, costs_modelled):
     """
     max_dd and max_dd_pct are tracked independently and may describe different
-    moments in the run (task-maxdd-brief.md): max_dd is the equity curve's
+    moments in the run: max_dd is the equity curve's
     largest dollar drawdown, max_dd_pct is its largest percentage drawdown. On a
     compounding equity curve these systematically diverge — the largest dollar
     drawdown tends to land late, at high equity, where it is a small percentage,
@@ -767,7 +766,7 @@ def compute_stats(trades, label, costs_modelled):
     losing = [t for t in trades if t['pnl'] < 0]
     total_pnl = sum(t['pnl'] for t in trades)
     final_equity = trades[-1]['equity'] if trades else INITIAL_DEPOSIT
-    # Direct indexing, not .get(..., 0.0) (task-4-findings-r1.md I3): every engine
+    # Direct indexing, not .get(..., 0.0): every engine
     # sets both keys on every trade dict, so a record missing one is a bug, and a
     # KeyError is the correct outcome — .get()'s silent 0.0 would print
     # "CostsModelled True / TotalFees $0.00", reading as modelled-and-negligible
@@ -798,7 +797,7 @@ def compute_stats(trades, label, costs_modelled):
         if dd_pct > max_dd_pct:
             max_dd_pct = dd_pct
 
-    # Mutually exclusive buckets (task-4-brief.md §5, C2): a breakeven stop-out
+    # Mutually exclusive buckets: a breakeven stop-out
     # status ('Stopped at breakeven' / 'Stopped at breakeven (gap)') counts only in
     # be_stops now, never also in stopped. The old substring-only buckets ('Stopped'
     # in status, 'breakeven' in status) counted such a trade in BOTH, inflating the
@@ -857,7 +856,7 @@ def fmt(val):
 
 def _results_filename(symbol, vname, interval):
     """
-    Symbol-parameterized results filename (task-4-findings-r1.md I1): before this
+    Symbol-parameterized results filename: before this
     fix every --symbol wrote to the same generic results_{vname}_{interval}.csv,
     so a second symbol's run silently overwrote the first's. Applied uniformly
     (including BTCUSDT) so no symbol is a special case here — these files are
@@ -875,7 +874,7 @@ def _equity_filename(symbol, vname, interval, start_year=None):
 
 def write_trades_csv(trades, filepath):
     """
-    Graduated fix (task-final-wave): also carries Gross P&L / Fee Cost /
+    Also carries Gross P&L / Fee Cost /
     Funding Cost per trade — the branch's headline claim is "cost-destroyed"
     and this per-trade CSV was the only artifact where a reader could NOT
     audit that trade by trade (only the already-net P&L was visible here).
@@ -902,9 +901,9 @@ def write_trades_csv(trades, filepath):
 
 def write_equity_csv(trades, filepath, start_year=None):
     """
-    N2 (task-5-6-findings-r2.md): the per-trade row is keyed off `exit_time`
-    (needs N3 — every engine's trade dicts carry it now), never the entry
-    `time` — every engine already returns `trades` sorted by exit_time (C1/C2),
+    The per-trade row is keyed off `exit_time`
+    (every engine's trade dicts carry it), never the entry
+    `time` — every engine already returns `trades` sorted by exit_time,
     so this is the order equity actually evolved in, and only exit_time stays
     monotonic against it once more than one position can be open at a time
     (run_multi_position's V5-Multi/V6-MBE1R, once positions overlap). The seed
@@ -940,7 +939,7 @@ def run_from_start_year(variant_name, interval, signals, candles, candle_time_id
 # LABELS
 # ═══════════════════════════════════════════════════════════════════════════════
 # Small pure formatters, factored out so the five places that used to hardcode
-# "BTCUSDT" regardless of --symbol (task-4-findings-r1.md I1: main()'s two banner
+# "BTCUSDT" regardless of --symbol (main()'s two banner
 # prints and the three chart titles below) share one source of truth, and so the
 # fix is testable without calling main() itself.
 
@@ -958,8 +957,8 @@ def _symbol_interval_title(symbol, interval):
 
 def _cost_table_header():
     """
-    Header for the per-variant TotalFees$/NetFunding$ table (task-4-findings-r1.md
-    M4). "NetFunding$", not "TotalFunding$": total_funding nets longs' payments
+    Header for the per-variant TotalFees$/NetFunding$ table. "NetFunding$", not
+    "TotalFunding$": total_funding nets longs' payments
     against shorts' credits (confirmed live: $841.96 net on a 269-BUY/273-SELL
     book against $36,750 of fees), so printing it as a total misrepresents it as
     funding drag rather than what it is — a signed net.
@@ -970,28 +969,26 @@ def _data_quality_block(symbol, interval, candles, repair_report, offending=(),
                           segments=None, segments_to_run=None,
                           max_gap_intervals=None, data_source=None):
     """
-    The per-series data-quality block (EXECUTION_MODEL.md §4, task-guards-brief.md,
-    task-guards-findings-r1.md C1/I2/I3), printed before the variant tables for
+    The per-series data-quality block (EXECUTION_MODEL.md §4), printed before the variant tables for
     every (symbol, interval) run — unconditionally, clean or not: "a clean
     series still prints the block — silence is not evidence of cleanliness."
 
     Always reports `bars` (the whole, un-sliced series length) and G3's repair
     count. Reports G1's `non-positive bars: N (allowed)` only when `offending`
     is non-empty — i.e. only when --allow-nonpositive actually let a run past a
-    non-positive bar (task-guards-findings-r1.md I2: before this fix, the
+    non-positive bar (before this fix, the
     override left no trace in the printed output at all, so a wall of
     downstream "skipped (unusable stop)" read as a strategy result rather than
     a waived data refusal).
 
     G2 reporting (`segments`/`segments_to_run`/`max_gap_intervals`/
     `data_source`) is opt-in: pass all four (as analyze.py's main() does) to
-    also report the resolved gap tolerance that produced `segments` (C1 — a
+    also report the resolved gap tolerance that produced `segments` (a
     silent magic number is what let the `1d` proxy tolerance fragment a real
     series and report it as one innocuous line, so the resolved value must be
     visible here, not just used), which segment(s) are about to run, and —
     whenever a segment is discarded — its bar count and time range. Leave
-    `segments` as None (analyze_multi.py's call, task-guards-findings-r1.md I3
-    — G2 is not wired into that file) to omit all of the segment-related
+    `segments` as None (a caller that does not wire in G2) to omit all of the segment-related
     lines; the block still prints unconditionally either way.
 
     `candles` is the full (repaired, positivity-checked, but NOT yet sliced to
@@ -1022,8 +1019,7 @@ def _data_quality_block(symbol, interval, candles, repair_report, offending=(),
 def _segment_label(symbol, seg_num, segments_to_run):
     """
     Per-segment output-filename/chart-title disambiguation (extracted out of
-    main() per the reviewer's "cannot verify" note on task-guards-findings-r1.md
-    — it lived inline in main(), which nothing may invoke, so nothing tested
+    main() — inline there, in a function nothing may invoke, nothing could test
     it). The common case — exactly one segment being run, true for `--segment
     longest` (the default) whenever the series has no gap, e.g. today's
     BTCUSDT — must stay byte-identical to the bare `symbol`; only `--segment
@@ -1035,7 +1031,7 @@ def _segment_label(symbol, seg_num, segments_to_run):
 def _segment_signal_counts(signals, seg_candle_time_idx):
     """
     (in_segment, out_of_segment) counts of `signals` against one segment's
-    candle-time index (task-guards-findings-r1.md I4).
+    candle-time index.
 
     run_single_position/run_multi_position already drop any signal whose time
     isn't in `candle_time_idx` (`start_idx is None: continue` /
@@ -1057,8 +1053,8 @@ def _build_series_report_entry(symbol, real_symbol, interval, data_source, seg_c
     task 6.6 (EXECUTION_MODEL.md §6): one `series[]` entry (with its own nested
     `variants[]`) for ONE segment actually run — the --json-out payload for one
     (symbol, interval, segment) iteration of main()'s loop. Extracted out of
-    main() (which nothing may invoke — task-5-6-brief.md's hard constraint on
-    regenerating the ~150 git-ignored CSV/PNG artifacts) so this wiring is
+    main() (which nothing may invoke, because it regenerates the ~150 git-ignored
+    CSV/PNG artifacts) so this wiring is
     testable on its own, the same reason `_data_quality_block` / `_segment_label`
     / `_segment_signal_counts` above were already extracted.
 
@@ -1066,14 +1062,14 @@ def _build_series_report_entry(symbol, real_symbol, interval, data_source, seg_c
     compute_stats, possibly None for a zero-trade variant). `skipped_by_variant`
     is main()'s own `{vname: skipped_unusable_stop}` dict; this function reads
     only V1-SL's count — the only engine_expressible variant (EXECUTION_MODEL.md
-    §0) — into the `skipped_unusable_stop_v1_sl` field (task-5-6-findings-r1.md
-    A2: named for whose count it is, so a consumer joining it against a V3
+    §0) — into the `skipped_unusable_stop_v1_sl` field (named for whose count it is, so
+    a consumer joining it against a V3
     metrics block cannot mis-attribute it silently) — see
     report_json.build_series_entry's own docstring for the full reasoning on why
     the series-level count is one variant's, not all six's.
 
-    `symbol` and `real_symbol` are deliberately separate (B2, task-final-wave-
-    findings-r2.md): `symbol` is main()'s `symbol_label` (M3) — `BTCUSDT_seg2`-
+    `symbol` and `real_symbol` are deliberately separate: `symbol` is main()'s
+    `symbol_label` — `BTCUSDT_seg2`-
     shaped under `--segment all` — and is what the JSON entry's own `symbol`
     field must carry, so two segments' entries never collide. `real_symbol` is
     the bare, unsegmented symbol tier lookup must key on instead: the coverage
@@ -1101,17 +1097,17 @@ def _equity_curve_xy(trades):
     """
     (times, equities) arrays for one equity-curve line, seeded with
     (trades[0]'s own entry `time`, INITIAL_DEPOSIT) then one point per trade
-    keyed off `exit_time` — NEVER the entry `time` (task-5-6-findings-r2.md N2:
-    `write_equity_csv`, plot_equity_curves and plot_equity_start_points all
+    keyed off `exit_time` — NEVER the entry `time` (`write_equity_csv`,
+    plot_equity_curves and plot_equity_start_points all
     used to plot `t['equity']` against `t['time']`, in list order — monotonic
     only when entry order equals exit order, true for run_single_position but
     false for run_multi_position's V5-Multi/V6-MBE1R once positions overlap).
-    Every engine returns `trades` already sorted by exit_time (C1/C2), so
+    Every engine returns `trades` already sorted by exit_time, so
     walking it in list order and reading `exit_time` is what keeps this axis
-    monotonic; needs N3 (every engine's trade dicts now carry `exit_time`).
+    monotonic (every engine's trade dicts carry `exit_time`).
 
     Pulled out of plot_equity_curves/plot_equity_start_points below — their
-    only PRODUCTION call site is main(), which the brief forbids running, and
+    only PRODUCTION call site is main(), which tests must not run, and
     while both functions are themselves plain top-level functions callable
     directly in a test (see test_main_labels.py), asserting on this axis
     construction previously meant either duplicating it in a test or paying for
@@ -1239,7 +1235,7 @@ def main():
                              "contiguous bar segment and reports every discarded span; 'all' runs "
                              "every segment separately. Never runs across a gap.")
     parser.add_argument('--max-gap-intervals', type=int, default=None, dest='max_gap_intervals',
-                        help="G2 (EXECUTION_MODEL.md §4, task-guards-findings-r1.md C1): explicit "
+                        help="G2 (EXECUTION_MODEL.md §4): explicit "
                              "override for the gap tolerance segment_series splits on, in units of "
                              "the interval's own bar duration. Always wins over the data-source-aware "
                              "default. Unset (default): resolved from --data-source and the interval "
@@ -1278,8 +1274,8 @@ def main():
     print()
 
     for interval in ['4h', '1d']:
-        # Symbol-parameterized paths, hard error if absent (task-4-findings-r1.md
-        # I1) — see _resolve_data_paths / _require_data_files docstrings.
+        # Symbol-parameterized paths, hard error if absent — see
+        # _resolve_data_paths / _require_data_files docstrings.
         sig_path, candle_path = _resolve_data_paths(symbol, interval, base_dir)
         _require_data_files(sig_path, candle_path, symbol, interval)
 
@@ -1288,8 +1284,8 @@ def main():
         candles, repair_report, offending = _load_and_guard_candles(
             candle_path, symbol, interval, args.allow_nonpositive)
 
-        # Resolved once per (symbol, interval) — EXECUTION_MODEL.md §3 / task-4-brief.md
-        # §3. A symbol absent from the registry is a hard error (registry.UnknownListing),
+        # Resolved once per (symbol, interval) — EXECUTION_MODEL.md §3. A symbol
+        # absent from the registry is a hard error (registry.UnknownListing),
         # never a default.
         listing = registry.lookup(symbol, args.data_source)
 
@@ -1298,7 +1294,7 @@ def main():
         # at 4h each carry one such hole ending at one venue boundary. Never
         # compute across it: --segment longest (default) runs only the longest
         # contiguous segment, --segment all runs every segment separately. The
-        # tolerance is resolved once here (task-guards-findings-r1.md C1) so the
+        # tolerance is resolved once here so the
         # exact same value is both used and printed below — never assumed.
         resolved_max_gap = dataguards.resolve_max_gap_intervals(
             args.max_gap_intervals, args.data_source, interval)
@@ -1344,7 +1340,6 @@ def main():
             # printed explicitly here so a reader doesn't mistake a signal
             # count that includes the discarded span's signals for the number
             # of trades this segment could possibly produce
-            # (task-guards-findings-r1.md I4).
             _in_segment, out_of_segment = _segment_signal_counts(signals, seg_candle_time_idx)
 
             print(f'\n{"#"*80}')
@@ -1372,11 +1367,11 @@ def main():
             # actually run. Gated on --json-out (not unconditional) so a plain run
             # touches no extra file (_build_series_report_entry's tier lookup reads
             # docs/reports/2026-09-06-phase5-coverage.csv) and does no extra work —
-            # "without it, behaviour is unchanged" (task-5-6-brief.md) reads as
+            # "without it, behaviour is unchanged" reads as
             # "without it, nothing here runs at all", not merely "nothing here
             # prints".
             #
-            # M3 (task-final-wave): `symbol_label`, NOT the bare `symbol` —
+            # `symbol_label`, NOT the bare `symbol` —
             # under --segment all on a series with more than one segment,
             # passing the bare symbol here made two series[] entries share
             # one (symbol, interval) key. _segment_label already disambiguates
@@ -1385,7 +1380,7 @@ def main():
             # for every published report); the JSON path just hadn't inherited
             # it.
             #
-            # B2 (task-final-wave-findings-r2.md): tier lookup, inside
+            # Tier lookup, inside
             # _build_series_report_entry, must NOT key on this same
             # `symbol_label` value — a synthetic '..._seg2' label has no row
             # in the coverage CSV and silently reads as "no tier on file",
@@ -1425,8 +1420,7 @@ def main():
 
             # Costs (EXECUTION_MODEL.md §2). `pnl` above is already net of these — this
             # table exists so the fee/funding drag is separately visible, not to be
-            # subtracted again. NetFunding$ is a SIGNED NET, not a total (task-4-
-            # findings-r1.md M4) — see _cost_table_header.
+            # subtracted again. NetFunding$ is a SIGNED NET, not a total — see _cost_table_header.
             print(f'\n{_cost_table_header()}')
             print(f'  {"─"*58}')
             for vname, s in all_stats:
@@ -1482,7 +1476,7 @@ def main():
 
     if args.json_out:
         # Deferred import: portfolio.py imports analyze.py's constants at ITS OWN
-        # top level (task-5-6-brief.md's module list), so analyze.py cannot import
+        # top level so analyze.py cannot import
         # portfolio.py at ITS top level without a real cycle. Importing here is
         # safe — main() only runs after this module has fully loaded — and is only
         # needed for Caps()'s two default values, which document "what a portfolio
@@ -1495,13 +1489,13 @@ def main():
             caps=_PortfolioCaps(),
             initial_deposit=INITIAL_DEPOSIT,
             risk_pct=RISK_PCT,
-            # I1 (task-final-wave): this run IS single-symbol (--symbol), even
+            # This run IS single-symbol (--symbol), even
             # though it sweeps six variants across two intervals — report the
             # one thing it does have a single answer for. variant/interval
             # stay None (report_json.build_run_block's own "not applicable,
             # never guessed" convention), same as universe_version above.
             symbols=[symbol],
-            # FIX 1 (final-review wave): which registry store backed this run's
+            # Which registry store backed this run's
             # fee/funding lookups — csv path or live universe_version.id, never
             # the DSN — so a sweep run without REGISTRY_DSN exported is never
             # silently indistinguishable from a registry-backed one.

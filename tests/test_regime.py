@@ -23,7 +23,7 @@ BASE = datetime(2024, 1, 1)
 def _time(i):
     """Signal/candle `time` values are naive datetimes in this codebase (see
     analyze.load_candles/load_signals' `parse_time`) -- not the bare ints the
-    original brief used. 4h step mirrors the engine's 4h interval fixtures
+    original design used. 4h step mirrors the engine's 4h interval fixtures
     elsewhere (e.g. test_main_labels.py)."""
     return BASE + timedelta(hours=4 * i)
 

@@ -17,3 +17,12 @@ venv/
 # OS
 .DS_Store
 .superpowers/
+
+# Test cache
+.pytest_cache/
+
+# Survivorship-free experiment: downloaded archive, pickles and private exports
+research/survivorship_free/data/
+research/survivorship_free/grounding/
+*.pkl
+*.zip

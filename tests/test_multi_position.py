@@ -33,7 +33,7 @@ def test_regression_6_2_stop_wins_over_reversal_on_same_bar():
     long_trade = next(t for t in trades if t['side'] == 'BUY')
     assert long_trade['close_price'] == 90
     assert 'Stopped' in long_trade['status']
-    # C1 (task-4-brief.md §5): the reversal signal (SELL, close=93) carries no sl,
+    # The reversal signal (SELL, close=93) carries no sl,
     # so on a use_sl=True variant the new SELL position it would have opened is
     # rejected outright, not resized off FALLBACK_SL_PCT. Previously unasserted.
     assert skipped == 1
@@ -91,7 +91,7 @@ def test_reversal_vs_stop_precedence_with_two_open_positions():
     assert 'Stopped' in pos_a['status']
     assert pos_b['close_price'] == 82
     assert pos_b['status'] == 'Closed by opposite signal'
-    # C1 (task-4-brief.md §5): the reversal signal (SELL, close=82) carries no sl,
+    # The reversal signal (SELL, close=82) carries no sl,
     # so the new SELL position it would have opened is rejected outright. Previously
     # unasserted.
     assert skipped == 1
@@ -119,9 +119,9 @@ def test_entry_bar_is_never_stop_checked():
     trade = trades[0]
     assert 'Stopped' not in trade['status']
     assert trade['close_price'] == 102
-    # 'Open (EOD)', not 'End of data' (task-final-wave graduated fix: one
+    # 'Open (EOD)', not 'End of data' (one
     # status word across all three engines — run_single_position already used
-    # 'Open (EOD)', and this engine's own divergence from it is how I4 happened).
+    # 'Open (EOD)', and this engine's own divergence from it caused a bug).
     assert trade['status'] == 'Open (EOD)'
     assert skipped == 0
 
@@ -153,7 +153,7 @@ def test_breakeven_move_then_stop_out_at_breakeven():
 
 def test_none_stop_is_skipped_and_counted_when_use_sl():
     """
-    C1 (task-4-brief.md §5): same null-stop rejection guard as the single-position
+    Same null-stop rejection guard as the single-position
     engine's — a signal carrying sl=None on a stop-using variant must be rejected
     outright, never resized against FALLBACK_SL_PCT.
     """
@@ -199,7 +199,7 @@ def test_pnl_is_net_of_fees_and_funding_and_equity_compounds_off_net():
     assert trade['gross_pnl'] == 400.0
     assert trade['fee_cost'] == pytest.approx(20.4)
     assert trade['funding_cost'] == pytest.approx(8240 / 8760)
-    # The identity task-4-brief.md §4 asks for, off the trade dict's own fields:
+    # The net-P&L identity, off the trade dict's own fields:
     assert trade['pnl'] == trade['gross_pnl'] - trade['fee_cost'] - trade['funding_cost']
     assert trade['pnl'] == pytest.approx(378.6593607305936)
     # Equity compounds off net, not gross (there is exactly one trade here).
@@ -208,7 +208,7 @@ def test_pnl_is_net_of_fees_and_funding_and_equity_compounds_off_net():
 
 def test_compute_stats_reads_honest_exit_chronology_not_entry_chronology():
     """
-    C2 (task-5-6-findings-r1.md): the identical defect to portfolio.py's C1, and
+    The identical defect to the one in portfolio.py, and
     the identical fix, inside run_multi_position: `trades.sort(key=lambda t:
     t['time'])` used to run before returning, and 'time' is the ENTRY time while
     trades are appended (and equity compounds) in EXIT order. Two same-direction
@@ -253,7 +253,7 @@ def test_compute_stats_reads_honest_exit_chronology_not_entry_chronology():
     assert (pos_a['time'], pos_b['time']) == (0, 2)            # entry order: A, then B
     assert (pos_a['exit_time'], pos_b['exit_time']) == (4, 3)  # A still exits LAST
 
-    # I5-equivalent: the returned list itself is exit-ordered (B first), not
+    # The returned list itself is exit-ordered (B first), not
     # entry-ordered and not merely whatever order they happened to be appended.
     assert [t['entry'] for t in trades] == [102, 100]
 
@@ -265,15 +265,15 @@ def test_compute_stats_reads_honest_exit_chronology_not_entry_chronology():
 
 def test_equity_and_pnl_pct_are_a_correct_cumulative_walk_across_two_closes():
     """
-    M1 (task-final-wave): run_multi_position now re-derives `equity`/
-    `pnl_pct` from INITIAL_DEPOSIT after sorting by exit_time, the same N1
+    run_multi_position now re-derives `equity`/
+    `pnl_pct` from INITIAL_DEPOSIT after sorting by exit_time, the same
     fix portfolio.run_portfolio's own re-derivation applies — "the third
     instance of this branch's recurring failure mode: a fix applied to one
-    engine and not its twin." Reuses the C2 fixture (B closes first at t=3, A
+    engine and not its twin." Reuses the overlapping-position fixture (B closes first at t=3, A
     closes last at t=4) and pins the exact cumulative walk INCLUDING fees, so
     a mistake in the re-derivation itself (e.g. using post-close equity as
     its own pre-close base, or not resetting the walk to INITIAL_DEPOSIT)
-    would be caught even though — as task-final-wave M1 itself notes — this
+    would be caught even though this
     engine's OWN append order is already provably exit-time-sorted for a
     single walked series (verified by mutation: deleting the re-derivation
     block changes no assertion's outcome here, because append order already

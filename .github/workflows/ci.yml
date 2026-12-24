@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - run: python -m pip install -r requirements.txt
+
+      # Deselected: these tests read the seed registry CSV from the sibling docs
+      # repository (../docs/data/universe-2026-09-02.csv), which is not checked
+      # out here. They run locally when docs is cloned next to this repository.
+      # Tests that need Postgres (REGISTRY_DSN) skip themselves.
+      # research/ holds experiment scripts that need a data cache not in git.
+      - run: >-
+          python -m pytest tests -rs
+          --deselect tests/test_registry.py::test_usdt_symbol_resolves_to_binance_row
+          --deselect tests/test_registry.py::test_bare_symbol_resolves_to_hyperliquid_row
+          --deselect tests/test_registry.py::test_hip3_prefixed_symbol_resolves_to_hyperliquid_row
+          --deselect tests/test_registry.py::test_dual_listing_trap_usdt_and_bare_resolve_to_different_listings
+          --deselect tests/test_registry.py::test_unknown_venue_symbol_raises_unknown_listing
+          --deselect tests/test_registry.py::test_data_source_for_venue_matches_lookups_own_costs_modelled_split
+          --deselect tests/test_registry.py::test_csv_lookup_survives_without_psycopg2
+          --deselect tests/test_registry.py::test_both_stores_agree_on_every_venue_symbol

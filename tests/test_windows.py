@@ -33,7 +33,7 @@ def _running_equity_trades(specs):
     Build a trade list the way analyze.py actually does: `equity` is a
     RUNNING total (INITIAL_DEPOSIT + cumulative pnl across ALL of `specs`, in
     order) -- not `_t`'s independent 100000 + this-trade's-own-pnl. Needed to
-    reproduce the equity-contamination bug (Critical review finding): a later
+    reproduce the equity-contamination bug: a later
     window's raw `equity` must carry an EARLIER window's pnl too, or slicing
     it off would trivially "fix" the number even with the bug still present.
 
@@ -96,7 +96,7 @@ def test_no_trades_at_all_gives_three_nones():
     assert out == {'train': None, 'test': None, 'full': None}
 
 
-# ── Equity rebasing (Critical review finding) ──────────────────────────────
+# ── Equity rebasing ────────────────────────────────────────────────────────
 #
 # compute_stats derives final_equity/return_pct/max_dd from each trade's
 # `equity` field, which (in a real trade list) is a running total across the
@@ -108,8 +108,8 @@ def test_no_trades_at_all_gives_three_nones():
 
 def test_losing_test_window_reports_negative_return_pct():
     """
-    Regression test for the equity-contamination bug. Reproduces the
-    reviewer's own repro numbers: train +$20,000 (raw equity 120000), test
+    Regression test for the equity-contamination bug. Uses the
+    original reproduction numbers: train +$20,000 (raw equity 120000), test
     -$5,000 (raw equity 115000 -- train's leftover gain, NOT test's own
     baseline). Before the fix, test's un-rebased return_pct read +15.0%; a
     window that LOST money must report a NEGATIVE return_pct.
@@ -150,14 +150,14 @@ def test_rebase_equity_discards_the_subset_s_inherited_equity():
     not average it in, not scale it, discard it.
     """
     subset = [_t(datetime(2026, 1, 1), datetime(2026, 2, 1), -5000)]
-    subset[0]['equity'] = 115000  # raw value inherited from a prior window, per the bug repro
+    subset[0]['equity'] = 115000  # raw value inherited from a prior window, as in the original bug
     rebased = windows._rebase_equity(subset)
     assert rebased[0]['equity'] == 95000
 
 
 def test_rebase_equity_returns_copies_and_does_not_mutate_the_input():
     """
-    Critical finding: an in-place rebase would make a second call on the same
+    An in-place rebase would make a second call on the same
     list see already-rewritten equity, so a caller passing the same trades to
     both window_stats and attribute_by_signal_type would get an answer that
     depends on call order. _rebase_equity must hand back new dicts and leave
@@ -200,7 +200,7 @@ def test_window_stats_does_not_mutate_input_trades():
 
 def test_window_stats_and_attribute_by_signal_type_agree_regardless_of_call_order():
     """
-    Critical finding's stated contract: "A caller passing the same list to
+    The stated contract: "A caller passing the same list to
     both functions must get the same answers regardless of call order."
     window_stats and attribute_by_signal_type must each rebase their own
     copy, so calling them back-to-back on the SAME list in either order

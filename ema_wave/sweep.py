@@ -18,7 +18,7 @@ report_json.py's total independence from analyze.py) already follows this
 same bare-import convention; this module does too, for the same reason.
 
 attribute_by_signal_type lives in windows.py, not report_json.py -- moved
-there (a prior review finding, see windows.py's and
+there (see windows.py's and
 tests/test_signal_type_attribution.py's docstrings) because report_json.py is
 documented as free of any dependency on analyze.py, and that function needs
 analyze.compute_stats.
@@ -68,7 +68,7 @@ def sweep_one(signals_path, candles_path, symbol, interval, listing, split_date,
 
     for stop_name, column in STOP_STRATEGIES.items():
         signals = load_signals(signals_path, stop_column=column)
-        # Per-window signal counts (task-11-brief.md IMPORTANT). Before this
+        # Per-window signal counts. Before this
         # fix every window row below was stamped with the export's WHOLE
         # signal count (len(signals)), train/test/full alike -- so a thin
         # test window (a real example: 56 signals, 6 trades) read as if it
@@ -143,7 +143,7 @@ def _row(symbol, interval, variant, stop_strategy, window, signal_type,
         'metrics': stats,
         'tier': tier,
         # registry.data_source_for_venue is the one place this rule is
-        # written (task-11-brief.md m-2) -- derived from listing.venue, not
+        # written -- derived from listing.venue, not
         # listing.costs_modelled, so this can never independently drift from
         # run_sweep.py's own data_source_for_venue (a thin re-export of the
         # same function).

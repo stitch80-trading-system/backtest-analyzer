@@ -1,6 +1,6 @@
 """
 Tests for admission.py — pluggable, causal admission ordering. Binding spec:
-EXECUTION_MODEL.md §5, phase6-followups/admission-brief.md.
+EXECUTION_MODEL.md §5.
 
 Two layers:
   - Unit tests drive admission.order_candidates directly against hand-built
@@ -92,13 +92,12 @@ def test_adx_nan_sorts_after_every_real_value_then_ties_break_alphabetically():
 
 
 # The two tests above call order_candidates directly against a hand-built
-# adx_by_symbol dict — they cannot catch a bug in portfolio.py's OWN wiring
-# of that dict (HIGH 2, admission-findings-r1.md): the reviewer shifted
-# EVERY symbol's admission-time ADX one bar into the future (`indicators.
-# adx_series(si.candles)[1:] + [float('nan')]`, in place of the correct
-# zip) — unambiguous lookahead — and all 235 tests still passed, because
-# nothing drove admission_order='adx' through a real run_portfolio() call.
-# The fixtures below build that real, run_portfolio-driven proof.
+# adx_by_symbol dict — they cannot catch a bug in portfolio.py's own wiring of
+# that dict. A mutation that shifted every symbol's admission-time ADX one bar
+# into the future (`indicators.adx_series(si.candles)[1:] + [float('nan')]`, in
+# place of the correct zip) is unambiguous lookahead, and all 235 tests of the
+# time still passed, because nothing drove admission_order='adx' through a real
+# run_portfolio() call. The fixtures below build that run_portfolio-driven proof.
 
 def _monotonic_uptrend_candles(n, start_time=0, start_price=100.0):
     """A candle series with a clean, unbroken uptrend on every bar — same
@@ -148,7 +147,7 @@ def _wiggle_candles_with_long_history(n, start_time):
 
 def test_adx_wiring_through_run_portfolio_uses_the_candidates_own_bar_not_the_next_one():
     """
-    HIGH 2 (admission-findings-r1.md): the run_portfolio-driven proof the two
+    The run_portfolio-driven proof the two
     tests above cannot provide.
 
     AAAA's ADX is NaN through its own bar 26 (unusable — structurally, by
@@ -172,8 +171,7 @@ def test_adx_wiring_through_run_portfolio_uses_the_candidates_own_bar_not_the_ne
     shifted so every symbol's admission-time value is read from index i+1
     instead of i), AAAA's bar-26 lookup would instead read its OWN bar-27
     value, 100.0 — comfortably above ZZZZ's ~71-72 at either bar — and AAAA
-    would WRONGLY win. See admission-report.md's Fix round 1 section for
-    that mutation applied for real and its actual (failing) output.
+    would WRONGLY win.
     """
     aaaa_candles = _monotonic_uptrend_candles(30, start_time=0)
     zzzz_candles = _wiggle_candles_with_long_history(130, start_time=-100)
@@ -203,9 +201,8 @@ def test_adx_wiring_through_run_portfolio_uses_the_candidates_own_bar_not_the_ne
 
 def test_trailing_pf_orders_descending_by_realized_pf_among_qualifying_symbols():
     """Both records are FINITE PF (deliberately, not the degenerate zero-
-    losers/inf case — that has its own dedicated test below, LOW of
-    admission-findings-r1.md, since inf sorts as its own group now and would
-    not exercise the -pf numeric ordering this test is actually about)."""
+    losers/inf case — that has its own dedicated test below, since inf sorts as
+    its own group now and would not exercise the -pf numeric ordering this test is actually about)."""
     candidates = [_cand('AAA', 'a'), _cand('BBB', 'a')]
     closed = {
         'AAA': _trades(-10, -10, -10, -10, -10),         # 5 losers -> pf = 0.0
@@ -217,7 +214,7 @@ def test_trailing_pf_orders_descending_by_realized_pf_among_qualifying_symbols()
 
 def test_trailing_pf_zero_losers_ranks_below_a_real_finite_pf_even_a_mediocre_one():
     """
-    LOW (admission-findings-r1.md): _profit_factor returns inf for a
+    _profit_factor returns inf for a
     zero-loser record — before this fix, 5 wins and no losses outranked a
     real PF of 3.0 earned over 200 trades, and note the sharper irony: TWO OR
     MORE symbols that both happen to have zero losers so far are NUMERICALLY
@@ -238,7 +235,7 @@ def test_trailing_pf_zero_losers_ranks_below_a_real_finite_pf_even_a_mediocre_on
 
 def test_trailing_pf_neutral_prior_sorts_after_every_qualifying_symbol_even_a_bad_one():
     """
-    "sorts after those that qualify" (the brief's own wording) is a GROUP
+    "sorts after those that qualify" (the rule's wording) is a GROUP
     boundary, not a numeric-value comparison: AAA qualifies (exactly
     MIN_CLOSED_TRADES) with a terrible pf=0.0, and must still outrank BBB,
     which has proven nothing yet. If the neutral prior were merely "assign PF
@@ -291,7 +288,7 @@ def test_stop_distance_missing_stop_sorts_after_every_usable_one():
 
 def test_stop_distance_non_positive_close_sorts_last_instead_of_raising():
     """
-    LOW (admission-findings-r1.md): abs(close - stop) / close used to raise
+    abs(close - stop) / close used to raise
     ZeroDivisionError for close == 0 — reachable through --allow-nonpositive
     (G1's override, dataguards.py) — and it fired DURING ORDERING, before
     calc_position_size ever got a chance to reject the signal cleanly
@@ -318,7 +315,7 @@ def test_stop_distance_non_positive_close_sorts_last_instead_of_raising():
 
 def test_run_portfolio_raises_for_stop_distance_combined_with_a_no_stop_variant():
     """
-    LOW (admission-findings-r1.md): 'stop-distance' ranks by
+    'stop-distance' ranks by
     abs(entry - sl_price) / entry — a quantity V2-NoSL (use_sl=False) never
     actually sizes or exits on (calc_position_size falls back to a flat
     FALLBACK_SL_PCT of entry for every candidate, uniformly, ignoring
@@ -369,7 +366,7 @@ def test_random_is_independent_of_input_list_order_given_the_same_seed():
 
 def test_random_diverges_from_alphabetical_over_a_multi_bar_run_at_n_equals_2():
     """
-    HIGH 1 (admission-findings-r1.md): n=2 was the silently degenerate case.
+    n=2 was the silently degenerate case.
     A bare `random.Random(ctx.seed)` reseeded IDENTICALLY at every admission
     round makes the shuffle a pure function of (seed, n) — at n=2 that is
     either [0, 1] or [1, 0], so ONE candidate (the (cluster_id, symbol)-first
@@ -383,8 +380,7 @@ def test_random_diverges_from_alphabetical_over_a_multi_bar_run_at_n_equals_2():
     two candidates and the SAME seed and asserts the winner is not the same
     symbol every single time. Under the pre-fix implementation this fails:
     AAA (the tie-break-first candidate) wins all 20 rounds, identically to
-    `alphabetical` — see admission-report.md's Fix round 1 for that mutation
-    and its real (failing) output.
+    `alphabetical`.
     """
     winners = []
     for t in range(20):
@@ -400,9 +396,9 @@ def test_random_diverges_from_alphabetical_over_a_multi_bar_run_at_n_equals_2():
 
 
 def test_random_same_seed_and_bar_still_gives_the_same_order_twice():
-    """The per-bar reseed (HIGH 1's fix) must not break determinism WITHIN one
-    bar: same seed, same candidates, same (implicit, shared) bar time, called
-    twice, still gives the same order — same property as
+    """The per-bar reseed (folding the bar time into the seed) must not break
+    determinism WITHIN one bar: same seed, same candidates, same (implicit,
+    shared) bar time, called twice, still gives the same order — same property as
     test_random_same_seed_gives_the_same_order_twice above, pinned separately
     here because that one predates the per-bar reseed and would not, on its
     own, catch a fix that reseeded from e.g. wall-clock time instead."""
@@ -416,7 +412,7 @@ def test_random_with_no_candidates_does_not_raise():
     """Routine, not an edge case: most bars of a real run admit no candidates
     at all, and run_portfolio calls order_candidates unconditionally every
     round regardless. The per-bar reseed reads the first candidate's own bar
-    time (HIGH 1's fix) — this pins that an empty candidate list is guarded
+    time — this pins that an empty candidate list is guarded
     before that read, not just that shuffling `[]` happens to no-op."""
     assert order_candidates([], _ctx('random', seed=0)) == []
 
@@ -456,10 +452,9 @@ def test_default_admission_order_is_alphabetical_and_matches_explicit():
     test_portfolio.py's own `test_admission_order_is_cluster_then_symbol_
     deterministic_regardless_of_input_order` already pins the DEFAULT call
     (no `admission_order` argument at all) against the pre-existing
-    (cluster_id, symbol) behaviour, unmodified by this change — that is the
-    brief's "an existing portfolio test's result must be unchanged" cited
-    directly. This test adds a narrower, explicit check: the default and an
-    explicit admission_order='alphabetical' produce the IDENTICAL result, and
+    (cluster_id, symbol) behaviour, so the existing portfolio test's result is
+    unchanged by the admission-order option. This test adds a narrower, explicit
+    check: the default and an explicit admission_order='alphabetical' produce the IDENTICAL result, and
     run_portfolio's own return dict says so.
     """
     signals_a = [signal(0, 'BUY', close=100, sl=90)]
@@ -481,7 +476,7 @@ def test_default_admission_order_is_alphabetical_and_matches_explicit():
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # NO LOOKAHEAD — driven through a real run_portfolio() call, asserting on an
-# actual admission decision (EXECUTION_MODEL.md §5 / admission-brief.md)
+# actual admission decision (EXECUTION_MODEL.md §5)
 # ═══════════════════════════════════════════════════════════════════════════════
 #
 # Scenario: two symbols, AAAA (cluster 'ca') and ZZZZ (cluster 'cz'), sharing
@@ -624,17 +619,15 @@ def test_the_same_scenario_under_alphabetical_makes_the_opposite_wrong_choice():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# HIGH 3 (admission-findings-r1.md): the winner-based assertions above pass
-# whenever a leak happens NOT to flip the winner — which is exactly what the
-# reviewer's subtler mutation did (a whole-series precompute filtered by
-# ENTRY time rather than exit time: it leaks two unfinished outcomes into the
-# t=96 ranking, but they happen to land as another AAAA loss and another
-# ZZZZ win, so the winner doesn't change and the full suite still passed).
-# "Exactly one failure across 235 tests" proved the earlier test was
-# specific, not that it was sensitive. The fix: assert what 'trailing-pf'
-# actually SAW at t=96 (the composition of ctx.closed_trades_by_symbol),
-# not just what it concluded from it — a leak that doesn't flip the winner
-# still shows up here.
+# The winner-based assertions above pass whenever a leak happens not to flip
+# the winner. A subtler mutation did exactly that: a whole-series precompute
+# filtered by entry time rather than exit time leaks two unfinished outcomes
+# into the t=96 ranking, but they happen to be another AAAA loss and another
+# ZZZZ win, so the winner does not change and the full suite still passed.
+# "Exactly one failure across 235 tests" proved the earlier test was specific,
+# not that it was sensitive. So this asserts what 'trailing-pf' actually saw at
+# t=96 (the composition of ctx.closed_trades_by_symbol), not just what it
+# concluded from it: a leak that doesn't flip the winner still shows up here.
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def test_trailing_pf_context_at_the_contested_bar_sees_exactly_the_trades_closed_by_then(monkeypatch):
